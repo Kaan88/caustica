@@ -141,10 +141,7 @@ fn main() {
     // the exe like the upscaler runtimes. Missing, the build goes on and the feature stays off.
     // A check-only build (tools/check_windows.sh) links nothing, so it copies nothing.
     if check_only.is_none() {
-        oidn_runtime(
-            out.ancestors().nth(3).expect("Cargo profile directory"),
-            windows,
-        );
+        oidn_runtime(&profile_dir(&out), windows);
     }
     // cfg(upscalers): bridge/vk.cpp is linked (NGX and XeSS on Vulkan). Always on Windows; on
     // Linux when tools/setup.sh fetched the DLSS SDK (engine-notes "Linux DLSS").
@@ -188,11 +185,7 @@ fn main() {
     println!("cargo:rerun-if-changed=vendor/ffmpeg/ffmpeg.exe");
     let ffmpeg = PathBuf::from("vendor/ffmpeg/ffmpeg.exe");
     if ffmpeg.exists() {
-        let exe_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap())
-            .ancestors()
-            .nth(3)
-            .map(PathBuf::from)
-            .unwrap();
+        let exe_dir = profile_dir(&PathBuf::from(env::var_os("OUT_DIR").unwrap()));
         let target = exe_dir.join("ffmpeg.exe");
         let stale = std::fs::metadata(&target).and_then(|m| m.modified()).ok()
             < std::fs::metadata(&ffmpeg).and_then(|m| m.modified()).ok();
@@ -225,7 +218,7 @@ fn main() {
     println!("cargo:rustc-link-lib=d3d12");
     println!("cargo:rustc-link-lib=dxgi");
     println!("cargo:rustc-link-lib=shlwapi");
-    let destination = out.ancestors().nth(3).expect("Cargo profile directory");
+    let destination = profile_dir(&out);
     // Upscaler runtimes are loaded from the executable's folder.
     for source in [
         "vendor/dlss/lib/Windows_x86_64/rel/nvngx_dlss.dll",
@@ -448,7 +441,7 @@ fn linux_upscalers(out: &std::path::Path) {
     println!("cargo:rustc-link-lib=static=nvsdk_ngx");
     println!("cargo:rustc-link-lib=dylib=stdc++");
     println!("cargo:rustc-link-lib=dylib=dl");
-    let destination = out.ancestors().nth(3).expect("Cargo profile directory");
+    let destination = profile_dir(out);
     let rel = lib.join("rel");
     for entry in std::fs::read_dir(&rel).expect("vendor/dlss/lib/Linux_x86_64/rel") {
         let source = entry.unwrap().path();
@@ -497,4 +490,16 @@ fn oidn_runtime(destination: &std::path::Path, windows: bool) {
             std::fs::copy(&source, &dest).expect("copy OIDN next to the exe");
         }
     }
+}
+
+/// The Cargo profile folder the exe lands in (`target/<profile>`), where the runtime DLLs go:
+/// the parent of the nearest `build` folder above `OUT_DIR`. Cargo 1.100 put `OUT_DIR` one level
+/// deeper (`build/<package>/<hash>/out`, was `build/<package>-<hash>/out`), so a fixed number
+/// of levels up sent every DLL into `build/` and the exe failed to start.
+fn profile_dir(out: &std::path::Path) -> PathBuf {
+    out.ancestors()
+        .find(|a| a.file_name().is_some_and(|n| n == "build"))
+        .and_then(std::path::Path::parent)
+        .expect("Cargo profile directory")
+        .to_path_buf()
 }

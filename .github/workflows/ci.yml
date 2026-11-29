@@ -34,7 +34,7 @@ jobs:
         with:
           fetch-depth: 0
       # Pinned to the owner's local toolchain, so CI clippy flags what local clippy flags.
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.0
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
@@ -146,7 +146,7 @@ jobs:
         with:
           fetch-depth: 0
       # Pinned to the owner's local toolchain, so CI clippy flags what local clippy flags.
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.0
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2

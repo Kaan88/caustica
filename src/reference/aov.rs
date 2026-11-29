@@ -152,9 +152,9 @@ impl<'a> Record<'a> {
             return;
         };
         let class = if event == V { 0 } else { self.label };
-        for k in 0..SLOTS {
-            let st = self.state[k];
-            self.state[k] = if k < l.slots && st != crate::lpe::DEAD {
+        for (k, state) in self.state.iter_mut().enumerate().take(SLOTS) {
+            let st = *state;
+            *state = if k < l.slots && st != crate::lpe::DEAD {
                 l.step(k, st, event, class) as u8
             } else {
                 crate::lpe::DEAD

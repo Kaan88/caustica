@@ -345,13 +345,27 @@ pub fn read_session(path: &Path) -> Option<Session> {
     Some(session)
 }
 /// A scene file's key: relative to the scenes folder when inside it, so a moved install keeps
-/// its favourites.
+/// its favourites. Kept per path for the run once the file is found: the Scenes window and the
+/// scene picker ask for every scene's key every frame, and working one out takes several file
+/// system calls (about 0.15 ms on Windows).
 pub fn key(scene: &Path) -> String {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static KEYS: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+    let keys = KEYS.get_or_init(Default::default);
+    if let Some(k) = keys.lock().unwrap_or_else(|e| e.into_inner()).get(scene) {
+        return k.clone();
+    }
     // Both canonical: the list holds relative paths, file dialogs give absolute ones.
-    crate::dirs::relative_to_scenes(scene).unwrap_or_else(|| {
-        let full = std::fs::canonicalize(scene).unwrap_or_else(|_| scene.to_path_buf());
-        full.to_string_lossy().replace('\\', "/")
-    })
+    let Ok(full) = std::fs::canonicalize(scene) else {
+        return scene.to_string_lossy().replace('\\', "/");
+    };
+    let k = crate::dirs::relative_to_scenes(&full)
+        .unwrap_or_else(|| full.to_string_lossy().replace('\\', "/"));
+    keys.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(scene.to_path_buf(), k.clone());
+    k
 }
 
 #[cfg(test)]

@@ -455,9 +455,9 @@ fn minimize(next: &[[Option<usize>; SYMBOLS]], accept: &[bool]) -> Result<Dfa, S
     };
     for (id, s) in reps.iter().enumerate() {
         dfa.accept[id] = accept[*s];
-        for sym in 0..SYMBOLS {
+        for (sym, next) in dfa.next[id].iter_mut().enumerate().take(SYMBOLS) {
             if let Some(t) = target(*s, sym) {
-                dfa.next[id][sym] = order[&class[t]];
+                *next = order[&class[t]];
             }
         }
     }

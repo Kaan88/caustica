@@ -334,9 +334,11 @@ pub struct UiState {
     pub graph: Vec<(u32, f64)>,
     /// Battle mode's graph (track 15): per quadrant, (GPU ms spent, RMSE x1000).
     pub battle_graph: [Vec<(f64, f64)>; 4],
-    /// Thumbnails: loaded textures by file, the background render (results, total, done) and
-    /// whether this session already asked for the missing ones.
+    /// Thumbnails: loaded textures by file, the files found missing (not looked for again each
+    /// frame until a render lands or the missing ones are asked for), the background render
+    /// (results, total, done) and whether this session already asked for the missing ones.
     pub thumbnails: std::collections::HashMap<std::path::PathBuf, egui::TextureHandle>,
+    thumbnails_absent: std::collections::HashSet<std::path::PathBuf>,
     thumbnail_jobs: Option<ThumbnailJobs>,
     thumbnails_requested: bool,
     pub scenes: Vec<crate::scenes::Entry>,
@@ -543,6 +545,7 @@ impl Default for UiState {
             graph: Vec::new(),
             battle_graph: Default::default(),
             thumbnails: Default::default(),
+            thumbnails_absent: Default::default(),
             thumbnail_jobs: None,
             thumbnails_requested: false,
             scenes: crate::scenes::list(),

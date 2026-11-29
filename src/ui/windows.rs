@@ -555,6 +555,7 @@ impl App {
     pub(super) fn request_thumbnails(&mut self, all: bool) {
         // Stale thumbnails go and bundled ones are copied in first; "all" re-renders regardless.
         crate::scenes::sync_thumbnails(&self.ui.scenes);
+        self.ui.thumbnails_absent.clear();
         let missing: Vec<_> = self
             .ui
             .scenes
@@ -582,6 +583,7 @@ impl App {
                 *done += 1;
                 match result {
                     Ok(path) => {
+                        self.ui.thumbnails_absent.remove(&path);
                         self.ui.thumbnails.remove(&path);
                     }
                     Err(title) => self.ui.toasts.push(Toast {
@@ -599,18 +601,24 @@ impl App {
         let mut loaded = 0;
         for e in &self.ui.scenes {
             let Some(path) = e.thumbnail() else { continue };
-            if loaded >= 4 || self.ui.thumbnails.contains_key(&path) || !path.is_file() {
+            if loaded >= 4
+                || self.ui.thumbnails.contains_key(&path)
+                || self.ui.thumbnails_absent.contains(&path)
+            {
                 continue;
             }
-            if let Ok(img) = image::open(&path) {
-                let rgba = img.to_rgba8();
-                let size = [rgba.width() as usize, rgba.height() as usize];
-                let image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                let texture =
-                    ctx.load_texture(path.to_string_lossy(), image, egui::TextureOptions::LINEAR);
-                self.ui.thumbnails.insert(path, texture);
-                loaded += 1;
-            }
+            // A file that is not there, or does not decode, is not tried again every frame.
+            let Some(img) = path.is_file().then(|| image::open(&path).ok()).flatten() else {
+                self.ui.thumbnails_absent.insert(path);
+                continue;
+            };
+            let rgba = img.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            let texture =
+                ctx.load_texture(path.to_string_lossy(), image, egui::TextureOptions::LINEAR);
+            self.ui.thumbnails.insert(path, texture);
+            loaded += 1;
         }
         if loaded > 0 || self.ui.thumbnail_jobs.is_some() {
             ctx.request_repaint_after(Duration::from_millis(200));
@@ -834,6 +842,7 @@ impl App {
                     state.scenes = crate::scenes::list();
                     state.scene_selected = None;
                     state.scene_dates.clear();
+                    state.thumbnails_absent.clear();
                 }
                 ui.add_space(6.);
                 // Typing in the search box goes back to the cards it filters.

@@ -192,8 +192,8 @@ impl Bvh {
                 continue;
             }
             if node.count > 0 {
-                for i in node.start as usize..(node.start + node.count) as usize {
-                    let t = &self.tris[i];
+                let (start, end) = (node.start as usize, (node.start + node.count) as usize);
+                for (i, t) in self.tris.iter().enumerate().take(end).skip(start) {
                     let (e1, e2) = (t.p[1] - t.p[0], t.p[2] - t.p[0]);
                     let pv = d.cross(e2);
                     let det = e1.dot(pv);

@@ -64,17 +64,23 @@ fn known(var: &str) -> Option<PathBuf> {
         .map(|d| d.join("caustica"))
 }
 /// %APPDATA%\Caustica, or the exe folder when portable. Builds before the rename kept prefs in
-/// %APPDATA%\CornellRTX: that folder is moved over once.
+/// %APPDATA%\CornellRTX: that folder is moved over once. Worked out once per run: the UI asks
+/// for it (through `cache`) for every scene card every frame.
 pub fn config() -> Option<PathBuf> {
-    if mode() == Mode::Portable {
-        return exe_dir();
-    }
-    let dir = known("APPDATA")?;
-    let old = dir.with_file_name("CornellRTX");
-    if !dir.exists() && old.is_dir() {
-        let _ = std::fs::rename(&old, &dir);
-    }
-    Some(dir)
+    static CONFIG: OnceLock<Option<PathBuf>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            if mode() == Mode::Portable {
+                return exe_dir();
+            }
+            let dir = known("APPDATA")?;
+            let old = dir.with_file_name("CornellRTX");
+            if !dir.exists() && old.is_dir() {
+                let _ = std::fs::rename(&old, &dir);
+            }
+            Some(dir)
+        })
+        .clone()
 }
 
 /// The shipped scenes folder (read-only when installed): next to the working directory (the
@@ -99,14 +105,21 @@ pub fn user_scenes() -> Option<PathBuf> {
     }
 }
 /// The folders a relative scene path (a mesh, texture or HDRI) is looked up in, user first.
+/// Worked out once per run (a dozen file system calls): the UI resolves scene paths against
+/// them every frame (`relative_to_scenes`, `assets::installed`).
 pub fn scene_roots() -> Vec<PathBuf> {
-    let mut v: Vec<PathBuf> = user_scenes().into_iter().collect();
-    if let Some(s) = scenes()
-        && !v.iter().any(|u| same(u, &s))
-    {
-        v.push(s);
-    }
-    v
+    static ROOTS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    ROOTS
+        .get_or_init(|| {
+            let mut v: Vec<PathBuf> = user_scenes().into_iter().collect();
+            if let Some(s) = scenes()
+                && !v.iter().any(|u| same(u, &s))
+            {
+                v.push(s);
+            }
+            v
+        })
+        .clone()
 }
 fn same(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
