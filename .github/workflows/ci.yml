@@ -238,11 +238,12 @@ jobs:
           fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
-          path: assets
+          # Not assets/: that is a repo folder (icons, logos, fonts), which would ship too.
+          path: release-files
           merge-multiple: true
       - name: Checksums and notes
         run: |
-          cd assets
+          cd release-files
           ls -l
           sha256sum -- * > SHA256SUMS
           cat SHA256SUMS
@@ -261,5 +262,5 @@ jobs:
           target_commitish: ${{ github.sha }}
           name: Caustica ${{ github.ref_name }}
           body_path: notes.md
-          files: assets/*
+          files: release-files/*
           fail_on_unmatched_files: true
