@@ -496,10 +496,37 @@ fn oidn_runtime(destination: &std::path::Path, windows: bool) {
 /// the parent of the nearest `build` folder above `OUT_DIR`. Cargo 1.100 put `OUT_DIR` one level
 /// deeper (`build/<package>/<hash>/out`, was `build/<package>-<hash>/out`), so a fixed number
 /// of levels up sent every DLL into `build/` and the exe failed to start.
+///
+/// With `build.build-dir` set (this machine's `~/.cargo/config.toml` sends it to `D:\cargo-build`)
+/// `OUT_DIR` sits in the build dir while the exe still lands in `<target-dir>/<profile>`: the
+/// DLLs then went to the build dir, D3D12 found no Agility SDK and NGX no DLSS runtimes. The
+/// target dir is `CARGO_TARGET_DIR` (relative to the manifest, where cargo is run from here) or
+/// `target`.
 fn profile_dir(out: &std::path::Path) -> PathBuf {
-    out.ancestors()
+    let profile = out
+        .ancestors()
         .find(|a| a.file_name().is_some_and(|n| n == "build"))
         .and_then(std::path::Path::parent)
         .expect("Cargo profile directory")
-        .to_path_buf()
+        .to_path_buf();
+    let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    // `target` and `target/validation` share one build dir: switching between them must rerun
+    // this script, or the second gets no DLLs.
+    println!("cargo:rerun-if-env-changed=CARGO_TARGET_DIR");
+    let target = env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .map_or_else(|| manifest.join("target"), |d| manifest.join(d));
+    if profile.starts_with(&target) {
+        return profile;
+    }
+    // `<profile>` or, cross-compiling, `<triple>/<profile>`, as below the build dir.
+    let mut dir = target;
+    if let Some(triple) = env::var_os("TARGET")
+        && profile.parent().and_then(|p| p.file_name()) == Some(triple.as_os_str())
+    {
+        dir.push(triple);
+    }
+    dir.push(profile.file_name().expect("Cargo profile name"));
+    std::fs::create_dir_all(&dir).expect("Create the exe's folder");
+    dir
 }

@@ -43,6 +43,11 @@ fn detect(exe_dir: Option<&Path>) -> Mode {
     Mode::Installed
 }
 pub fn mode() -> Mode {
+    // Unit tests run with the repo as the working directory, but from cargo's build dir, which
+    // `build.build-dir` (this machine's ~/.cargo/config.toml) puts outside any `target` folder.
+    if cfg!(test) {
+        return Mode::Development;
+    }
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| detect(exe_dir().as_deref()))
 }
@@ -313,7 +318,7 @@ mod tests {
             )),
             Mode::Development
         );
-        // Tests run from target/…/deps.
+        // Tests always run as Development (`mode`), wherever cargo's build dir is.
         assert_eq!(mode(), Mode::Development);
         let n = copy_tree(&portable, &tmp.join("copy"));
         assert_eq!(n, 1);
