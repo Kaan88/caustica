@@ -529,6 +529,8 @@ pub struct Swapchain {
     pub hdr: u8,
     /// Whether the surface offered the wanted mode's format and colour space (else SDR).
     pub hdr_ok: bool,
+    /// The wanted HDR pair the surface lacked at the last `recreate`, already logged.
+    missing_logged: Option<(vk::Format, vk::ColorSpaceKHR)>,
     /// The peak last sent through `VK_EXT_hdr_metadata`; 0 after a rebuild.
     metadata_peak: f32,
 }
@@ -553,6 +555,7 @@ impl Swapchain {
             vsync,
             hdr: 0,
             hdr_ok: true,
+            missing_logged: None,
             metadata_peak: 0.,
         };
         unsafe { s.recreate(d, size)? };
@@ -610,8 +613,12 @@ impl Swapchain {
             let hdr = wanted
                 .and_then(|(f, c)| formats.iter().find(|s| s.format == f && s.color_space == c));
             self.hdr_ok = self.hdr == 0 || hdr.is_some();
-            // Names what the surface offers instead: the evidence when HDR falls back.
-            if let (Some((f, c)), None) = (wanted, hdr) {
+            // Names what the surface offers instead: the evidence when HDR falls back. Once per
+            // missing pair, not on every resize while it stays missing.
+            let missing = wanted.filter(|_| hdr.is_none());
+            if let Some((f, c)) = missing
+                && self.missing_logged != missing
+            {
                 let offered: Vec<_> = formats
                     .iter()
                     .map(|s| format!("{:?} / {:?}", s.format, s.color_space))
@@ -621,6 +628,7 @@ impl Swapchain {
                     offered.join(", ")
                 );
             }
+            self.missing_logged = missing;
             let format = hdr
                 .or_else(|| {
                     [vk::Format::B8G8R8A8_UNORM, vk::Format::R8G8B8A8_UNORM]
