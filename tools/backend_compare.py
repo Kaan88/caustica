@@ -1,8 +1,8 @@
 """D3D12 against Vulkan from one exe: one table of image difference and timings per scene
 (roadmap "D3D12 phase-out", phase 0).
 
-    python tools/backend_compare.py [--exe PATH] [--scenes a,b,...] [--size 960x600]
-                                    [--frames 256] [--spp 4] [--rr] [--out DIR]
+    python tools/backend_compare.py [--exe PATH] [--scenes a,b,... | --all] [--size 960x600]
+                                    [--frames 256] [--spp 4] [--rr] [--out DIR] [--timeout S]
 
 Each scene renders on both renderers with the same switches: raw accumulation (no denoiser,
 scale 1), `--no-vsync`, the display pinned (auto exposure and the Eyes look off) and the clock
@@ -21,6 +21,15 @@ Default list: perf-history presets 0, 13, 17 and 21, Sponza, stylised-forest, gl
 fairy-lights, one BDPT scene (veach-ajar), one photon-mapping scene (cornell-caustic with
 integrator 2), one spectral scene (blackbody-forge) and one HDRI scene (hdri-noon-spheres).
 Sponza and the HDRI scene need tools/fetch_assets.ps1. Exits 1 if any scene fails.
+
+--all takes every scene file of every pack folder instead (scenes/<pack>/*.json, each at its own
+settings and integrator; the self-test's catalogue), by path. A run that takes longer than
+--timeout seconds fails its scene. --set key=json goes to both renderers for every scene.
+
+Scenes in PINNED are compared with switches that take out a difference below our code (engine-notes
+"D3D12 phase-out", image parity): sponza-cloth reads its textures at mip 0, since the GPU's mip
+and anisotropic filtering return slightly different texels through D3D12 and Vulkan from the same
+images, sampler and gradients, which its near curtain, seen edge-on, turns into a 4 % block.
 """
 import argparse
 import os
@@ -50,16 +59,40 @@ DEFAULT = {
     'blackbody-forge': [],                             # spectral path tracing
     'hdri-noon-spheres': [],                           # HDRI environment
 }
+# scene stem: switches for the comparison only (see the docstring)
+PINNED = {
+    'sponza-cloth': ['--set', 'lod0_textures=true'],
+}
 FIELDS = ('gpu_ms_mean', 'trace_ms_mean', 'reconstruct_ms_mean', 'frame_ms_mean')
 
 
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PACKS = ('builtin', 'generated', 'meshes', 'environments', 'materials')
+
+
+def catalogue(root):
+    """Every scene file of every pack folder, as paths relative to the repo root."""
+    return [f'scenes/{pack}/{f}' for pack in PACKS
+            for f in sorted(os.listdir(os.path.join(root, 'scenes', pack)))
+            if f.endswith('.json') and f != 'pack.json']
+
+
 def scene_args(name):
-    return ['--preset', name[7:]] if name.startswith('preset:') else ['--scene', name]
+    if name.startswith('preset:'):
+        return ['--preset', name[7:]]
+    return ['--scene', os.path.join(ROOT, name) if name.endswith('.json') else name]
 
 
-def run(cmd):
-    r = subprocess.run(cmd, capture_output=True, text=True,
-                       creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+def stem_of(name):
+    return os.path.splitext(os.path.basename(name))[0] if name.endswith('.json') else name.replace(':', '-')
+
+
+def run(cmd, timeout=None):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    except subprocess.TimeoutExpired:
+        return -1, f'timed out after {timeout} s'
     return r.returncode, r.stdout + r.stderr
 
 
@@ -81,7 +114,10 @@ def compressed(a):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--exe', default=os.path.join('target', 'validation', 'release', 'caustica.exe'))
-    p.add_argument('--scenes', default=','.join(DEFAULT), help='comma-separated; preset:N or a scene name')
+    p.add_argument('--scenes', default=','.join(DEFAULT), help='comma-separated; preset:N, a scene name or a path')
+    p.add_argument('--all', action='store_true', help='every scene file of every pack folder')
+    p.add_argument('--timeout', type=float, default=900, help='seconds per run before the scene fails')
+    p.add_argument('--set', action='append', default=[], help='key=json for both renderers (repeatable)')
     p.add_argument('--size', default='960x600')
     p.add_argument('--frames', type=int, default=256)
     p.add_argument('--spp', type=int, default=4)
@@ -96,21 +132,27 @@ def main():
     os.makedirs(a.out, exist_ok=True)
     common = ['--headless', '--no-vsync', '--width', w, '--height', h, '--time', '0',
               '--set', 'auto_exposure=false', '--set', 'eyes=false']
+    for kv in a.set:
+        common += ['--set', kv]
     header = f'{"scene":20} {"D3D12/VK":>8} {"z":>6} {"worst blk":>9} {"rmse":>6}  ' + \
              '  '.join(f'{b + " gpu/trace":>17}' for b in BACKENDS)
     if a.rr:
         header += '  ' + '  '.join(f'{b + " RR gpu":>12}' for b in BACKENDS)
-    print(header)
+    print(header, flush=True)
+    names = catalogue(ROOT) if a.all \
+        else [s for s in a.scenes.split(',') if s]
     failed = 0
-    for name in [s for s in a.scenes.split(',') if s]:
-        extra = DEFAULT.get(name, [])
-        stem = name.replace(':', '-')
+    for name in names:
+        stem = label = stem_of(name)
+        extra = DEFAULT.get(name, []) + PINNED.get(stem, [])
+        if not name.endswith('.json'):
+            label = name
         images, times, why = {}, {}, ''
         for b in BACKENDS:
             path = os.path.join(a.out, f'{stem}.{b}.exr')
             code, out = run([a.exe, f'--{b}', *scene_args(name), *common, *extra, '--no-rr', '--raw',
                              '--scale', '1', '--spp', str(a.spp), '--samples', str(a.frames * a.spp),
-                             '--frames', str(a.frames), '--capture', path])
+                             '--frames', str(a.frames), '--capture', path], a.timeout)
             t, err = timings(out, b) if code == 0 else (None, f'exit {code}: ' + (out.strip().splitlines() or [''])[-1][:110])
             if t is None:
                 why = f'{b}: {err}'
@@ -119,26 +161,27 @@ def main():
             images[b] = exr.read(path)
             if a.rr:
                 code, out = run([a.exe, f'--{b}', *scene_args(name), *common, *extra, '--require-rr',
-                                 '--frames', str(a.frames), '--capture', os.path.join(a.out, f'{stem}.{b}.rr.png')])
+                                 '--frames', str(a.frames), '--capture', os.path.join(a.out, f'{stem}.{b}.rr.png')], a.timeout)
                 t, err = timings(out, b) if code == 0 else (None, f'exit {code}')
                 times[b]['rr_gpu_ms_mean'] = t['gpu_ms_mean'] if t else float('nan')
         if why:
-            print(f'{name:20} FAILED  {why}')
+            print(f'{label:20} FAILED  {why}', flush=True)
             failed += 1
             continue
         g, v = images['d3d12'], images['vulkan']
         if g.shape != v.shape:
-            print(f'{name:20} FAILED  image sizes differ: {g.shape} against {v.shape}')
+            print(f'{label:20} FAILED  image sizes differ: {g.shape} against {v.shape}', flush=True)
             failed += 1
             continue
         ratio, z, (bz, br, _at), bad = test(g[..., :3], v[..., :3], 8, a.z, a.floor)
         rmse = np.sqrt(((compressed(g) - compressed(v)) ** 2).mean()) * 1000
         failed += bad
-        row = f'{name:20} {ratio:8.4f} {z:6.2f} {br:9.4f} {rmse:6.2f}  ' + '  '.join(
+        row = f'{label:20} {ratio:8.4f} {z:6.2f} {br:9.4f} {rmse:6.2f}  ' + '  '.join(
             f'{times[b]["gpu_ms_mean"]:8.2f}/{times[b].get("trace_ms_mean", float("nan")):<8.2f}' for b in BACKENDS)
         if a.rr:
             row += '  ' + '  '.join(f'{times[b]["rr_gpu_ms_mean"]:12.2f}' for b in BACKENDS)
-        print(row + ('  FAIL' if bad else '  ok'))
+        print(row + ('  FAIL' if bad else '  ok'), flush=True)
+    print(f'{len(names) - failed} of {len(names)} scenes pass')
     sys.exit(1 if failed else 0)
 
 

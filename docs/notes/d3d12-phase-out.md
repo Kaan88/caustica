@@ -172,10 +172,76 @@ On and off differ in about 90,500 pixels on all three working rows.
 
 D3D12 on compute tracers (`CAUSTICA_NO_SER=1`, 3 runs, OMM on / off): sponza 7.82 / 8.18, sponza-cloth 13.64 / 14.42. So of Sponza's gap (Vulkan 10.43 against D3D12 7.10), the SER tracers explain about 10 % (7.82 against 7.10). The rest, Vulkan's compute tracer about 33 % slower than D3D12's with micromaps on both, is not alpha and remains open for phase 2.
 
-**Images.** Vulkan OMM on and off: max absolute difference 6.6e-7 on Sponza (RMSE 0, the oracle test passes with ratio 1.0000); sponza-cloth is bit-identical. D3D12 OMM on and off: max 1.3e-5 on Sponza, sponza-cloth bit-identical. D3D12 against Vulkan, Sponza: ratio 0.9993, z -3.90, worst block 0.9967, as in the first comparison table and the same with OMM on or off. sponza-cloth fails D3D12 against Vulkan (worst block 0.964, z -1.02) before and after this change, and with OMM on or off. It isn't in `backend_compare.py`'s list. The cause is not traced; it is open in the roadmap. `backend_compare.py` on the new exe passes all 12 scenes. Every ratio, z, worst block and RMSE equals the first comparison table's, Sponza included. One run of Sponza timed 7.54 ms on D3D12 and 9.76 ms on Vulkan.
+**Images.** Vulkan OMM on and off: max absolute difference 6.6e-7 on Sponza (RMSE 0, the oracle test passes with ratio 1.0000); sponza-cloth is bit-identical. D3D12 OMM on and off: max 1.3e-5 on Sponza, sponza-cloth bit-identical. D3D12 against Vulkan, Sponza: ratio 0.9993, z -3.90, worst block 0.9967, as in the first comparison table and the same with OMM on or off. sponza-cloth fails D3D12 against Vulkan (worst block 0.964, z -1.02) before and after this change, and with OMM on or off. It isn't in `backend_compare.py`'s list. The cause is texture filtering, not the cloth ("Phase 1, image parity" below). `backend_compare.py` on the new exe passes all 12 scenes. Every ratio, z, worst block and RMSE equals the first comparison table's, Sponza included. One run of Sponza timed 7.54 ms on D3D12 and 9.76 ms on Vulkan.
 
 **Checks.** `verify.ps1 -Release -Backend vulkan` passes with the validation layer on: 416 unit tests, among them `micromap_declaration` for the patch. The self-test ran 478 frames with every scene file, Sponza and sponza-cloth included, and raised no validation message. Oracle GPU/CPU 0.9996 / 1.0061 / 0.9861. `verify.ps1 -Release` (D3D12) passes too.
 
+
+## Phase 1, image parity: Vulkan matches D3D12 (2026-12-10)
+
+Vulkan renders every scene file within noise of D3D12, and it passes the oracle wherever D3D12 does. One scene, sponza-cloth, and two texture scenes differ beyond noise. The cause is below our code: from the same images, sampler and gradients, the GPU's mip and anisotropic filtering returns slightly different texels through the two APIs. No renderer change was needed. Release exe, RTX 4070 Ti SUPER, driver 621.14.
+
+**Oracle (GPU against the CPU reference), default list of 8 scenes, 320 x 240, 1024 GPU / 512 CPU spp.** Each integrator runs against the CPU path tracer (`--integrator N`). The Vulkan runs reuse D3D12's CPU captures (`--reuse-cpu`; the CPU reference is deterministic).
+
+| integrator | D3D12 | Vulkan |
+|---|---|---|
+| 0, path tracer | 8 of 8 | 8 of 8 |
+| 1, BDPT | 8 of 8 | 8 of 8 |
+| 2, photon mapping | 3 of 8 | 3 of 8 |
+
+Photon mapping fails the same five scenes on both renderers, with the same numbers to the third decimal: mirror-room 1.0103, white-furnace 0.9942, nighthawks 1.0071, aquarium 0.9926 and shape-material-matrix 1.0356. That is photon mapping's own bias against the path tracer (roadmap "Now e"), not Vulkan's.
+
+**Every scene file (`backend_compare.py --all`), 170 files, 640 x 400, 64 frames x 4 spp:**
+- 166 passed the first time.
+- Three runs crashed while a cargo build ran beside them, and passed on a rerun: kaleidoscope-15 ("LLVM ERROR: out of memory" on D3D12), and beautiful-game and Sponza (a panic on Vulkan).
+- fairy-lights failed one block (0.946) at 256 spp. At 2048 spp it passes (ratio 1.0000, z -0.61). The default list's old z 6.7 at 960 x 600 is noise too: at 4096 spp it is z 2.23.
+- So all 170 pass.
+
+Some rows pass with little power at 256 spp, so they were rerun at 2048 spp (640 x 400):
+
+| scene | D3D12 / VK | z | worst block | note |
+|---|---|---|---|---|
+| underwater | 0.9921 | -0.29 | 0.6173 | caustic fireflies; ok |
+| diamond-fire | 0.9903 | -0.60 | 0.9997 | ok |
+| sun-greenhouse | 1.0006 | 0.06 | 0.9999 | ok (a 7.1 block at 256 spp) |
+| mirror-maze | 0.9999 | -0.74 | 1.0019 | ok |
+| texture-loft-corner | 0.9987 | -12.35 | 0.9935 | passes only on the 0.2 % floor; at mip 0: 0.9999, z -1.00 |
+| texture-brick-box | 0.9997 | -7.17 | 0.9912 | at mip 0: 1.0000, z -1.57 |
+
+**sponza-cloth: texture filtering, not the cloth.** It fails at 960 x 600, 1024 spp: ratio 0.9995 and z -1.02 overall, but the blocks at the near left curtain, seen almost edge-on, read 0.964 and 0.972 (block z about -12). Steps, in order:
+- **The cloth state is the same.** `--time 0` freezes the scene with physics off (`reference::at_time`), so both renderers draw each curtain's rest grid. The variant without the curtains' maps passes (1.0001, worst block 1.0018). At mip 0, both renderers' albedo views match pixel for pixel on the same rays. Neither could hold if the geometry differed.
+- **Not sheen, alpha or micromaps.** With sheen 0 it still fails (worst block 0.951). The fabrics (glTF materials 14-19) are OPAQUE. Micromaps on or off gave identical images (micromap row).
+- **Texture filtering.** The curtains take Sponza's base colour, metal-roughness and normal maps. With `anisotropy=1` (isotropic) the scene passes (worst block 0.989). With `lod0_textures=true` (mip 0) it passes (1.0025). The albedo view (`view=2`, 64 spp, same rays on both) on that curtain:
+
+  | albedo view, curtain region, RGB | D3D12 | Vulkan |
+  |---|---|---|
+  | as shipped (anisotropic, 16 taps) | 0.276 / 0.153 / 0.077 | 0.283 / 0.160 / 0.079 |
+  | `anisotropy=1` | 0.288 / 0.167 / 0.081 | 0.289 / 0.168 / 0.081 |
+  | `lod0_textures=true` | 0.2529 / 0.1292 / 0.0714 | 0.2529 / 0.1292 / 0.0714 |
+
+  Over the whole frame, D3D12's albedo is 0.14 % darker than Vulkan's, mostly at texture edges. The curtain is where the footprint is longest. Normal maps (UNORM) differ too, so this is not sRGB decoding. At 120 x 75, where coarse mips dominate, Vulkan is 0.25 % brighter, not wildly off, so the Vulkan mip chain isn't corrupt.
+- **The inputs are the same:**
+  - the CPU-built mips, uploaded whole on both (`R8G8B8A8_SRGB` / `_UNORM`, the full chain in the view);
+  - the sampler: linear min, mag and mip, wrap, max anisotropy 16, LOD 0 to unclamped, no bias;
+  - the `SampleGrad` gradients from the shared HLSL, with the ray-cone constants from the shared `Constants`.
+
+  What differs is the hardware filter's answer through the two APIs. One unconfirmed candidate is the NVIDIA driver's per-API filtering optimisations (the control panel's trilinear and anisotropic sample optimisations).
+- **The comparison is fixed, not the renderer.** `backend_compare.py` compares sponza-cloth with `--set lod0_textures=true` (its `PINNED` table). At 960 x 600, 1024 spp it passes: 0.9997, z -0.90, worst block 1.0025, RMSE 2.21.
+
+**Default list again (960 x 600, 1024 spp)**, from this exe: every ratio, z, worst block and RMSE equals the first comparison table's, Sponza's 0.9993 / -3.90 included.
+
+**Tools added:**
+- `backend_compare.py`:
+  - `--all` takes every pack file by path;
+  - `--set key=json` goes to both renderers;
+  - `--timeout` fails a hung scene;
+  - `PINNED` holds per-scene comparison switches;
+  - a pass count is printed at the end.
+- `oracle.py`:
+  - `--reuse-cpu` takes an existing CPU capture;
+  - with `--backend`, the GPU capture's name carries the backend, so both renderers can share one `--out`.
+
+**Checks.** `verify.ps1 -Release -Backend vulkan` passes with the validation layer on ("validation layer on (1.4.363)", no validation messages): 418 unit tests, 478 self-test frames, oracle 0.9996 / 1.0061 / 0.9861. `verify.ps1 -Release` (D3D12) passes, oracle 0.9993 / 1.0027 / 0.9816. Only Python tools and docs changed, so D3D12's output is as before.
 
 ## First comparison table (2026-11-17)
 
@@ -196,4 +262,4 @@ D3D12 on compute tracers (`CAUSTICA_NO_SER=1`, 3 runs, OMM on / off): sponza 7.8
 | blackbody-forge (spectral) | 0.9999 | -0.87 | 0.9982 | 0.94 | 3.68 / 3.60 | 4.17 / 4.09 |
 | hdri-noon-spheres | 0.9996 | -0.32 | 1.0000 | 10.31 | 1.74 / 1.67 | 8.40 / 8.32 |
 
-fairy-lights' z 6.7 passes only through the 0.2 % floor (ratio 1.0005); worth a second look at more samples. Read as leads for phase 2: Vulkan is slower on Sponza (+46 %), veach-ajar BDPT (+42 %), the HDRI scene (4.8x) and the spectral scene (+13 %), and faster on fairy-lights (3.2x less GPU time, ReSTIR on there by default) and slightly faster on the simple presets. None of these causes is traced yet; the Sponza gap matches the missing opacity micromaps in the phase 1 table.
+fairy-lights' z 6.7 passes only through the 0.2 % floor (ratio 1.0005); at 4096 spp it is z 2.23, so it was noise ("Phase 1, image parity"). Read as leads for phase 2: Vulkan is slower on Sponza (+46 %), veach-ajar BDPT (+42 %), the HDRI scene (4.8x) and the spectral scene (+13 %), and faster on fairy-lights (3.2x less GPU time, ReSTIR on there by default) and slightly faster on the simple presets. None of these causes is traced yet; the Sponza gap matches the missing opacity micromaps in the phase 1 table.

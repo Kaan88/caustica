@@ -5,7 +5,7 @@
                            [--cpu-integrator 0|1|2|same] [--keep-filter] [--time T]
                            [--cpu-truth rows|all] [--cpu-set key=json] [--gpu-set key=json]
                            [--size 320x240] [--gpu-spp 1024] [--cpu-spp 512] [--out DIR]
-                           [--blur-frame N [--fps 24]] [--backend d3d12|vulkan]
+                           [--blur-frame N [--fps 24]] [--backend d3d12|vulkan] [--reuse-cpu]
 
 The test is statistical. d = GPU - CPU luminance per pixel; the scene structure cancels and
 what is left is the noise of both renders, so the standard error of the image mean of d is
@@ -36,7 +36,11 @@ GPU's --spp as its frame, so its bias matches only with --cpu-spp equal to --gpu
 GPU's --integrator; a scene file's integrator is overridden either way), and --rgb turns spectral off on both. With
 --integrator other than 0 both sides take a 1-pixel box filter unless --keep-filter. Default list:
 the scenes measured when the reference was written. --backend picks the GPU side's renderer (the
-CPU side never uses one).
+CPU side never uses one); with it the GPU capture's name carries the backend, so both renderers can
+share one --out. --reuse-cpu takes a CPU capture already in --out instead of rendering it again
+(the CPU reference is deterministic, so the same switches give the same image). Nothing checks that
+the earlier run used the same switches (size, spp, integrator, --set): give each set its own --out.
+The dropped count is then not shown.
 """
 import argparse
 import os
@@ -120,6 +124,8 @@ def main():
                    help='a scene the CPU reference skips counts as a failure (tools/verify.ps1)')
     p.add_argument('--backend', choices=['d3d12', 'vulkan'],
                    help="the GPU side's renderer (default: the exe's own, D3D12 on Windows, Vulkan on Linux)")
+    p.add_argument('--reuse-cpu', action='store_true',
+                   help='use a CPU capture already in --out instead of rendering it again')
     a = p.parse_args()
     # A relative path fails in subprocess on Windows unless the cwd is the repo root.
     a.exe = os.path.abspath(a.exe)
@@ -155,7 +161,7 @@ def main():
     for name in [s for s in a.scenes.split(',') if s]:
         stem = name.replace(':', '-')
         cpu = os.path.join(a.out, stem + f'.cpu{cpu_integrator}.exr')
-        gpu = os.path.join(a.out, stem + f'.gpu{a.integrator}.exr')
+        gpu = os.path.join(a.out, stem + f'.gpu{a.integrator}' + (f'.{a.backend}' if a.backend else '') + '.exr')
         # The CPU reference path-traces by default, the judge for every GPU integrator.
         when = [] if a.blur_frame is None else ['--reference-time', str(a.blur_frame / a.fps)]
         per = 1 if a.firefly > 0 else 4
@@ -163,8 +169,11 @@ def main():
         # shrinking per frame), so the CPU takes the GPU's frames: same --spp, and the same
         # frame count needs --cpu-spp equal to --gpu-spp.
         frames_cpu = ['--spp', str(per)] if cpu_integrator == 2 else []
-        code, out = run([a.exe, *scene_args(name), *size, *when, *frames_cpu, *cpu_extra,
-                         '--set', f'integrator={cpu_integrator}', '--set', f'firefly={a.firefly}', '--reference', str(a.cpu_spp), '--capture', cpu])
+        if a.reuse_cpu and os.path.exists(cpu):
+            code, out = 0, ''
+        else:
+            code, out = run([a.exe, *scene_args(name), *size, *when, *frames_cpu, *cpu_extra,
+                             '--set', f'integrator={cpu_integrator}', '--set', f'firefly={a.firefly}', '--reference', str(a.cpu_spp), '--capture', cpu])
         if code != 0:
             why = out.strip().splitlines()[-1] if out.strip() else f'exit {code}'
             print(f'{name:28} SKIP  {why[:110]}')
