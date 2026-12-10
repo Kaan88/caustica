@@ -19,7 +19,7 @@ pub const FULLY_TRANSPARENT: u32 = -1i32 as u32;
 pub const FULLY_OPAQUE: u32 = -2i32 as u32;
 pub const FULLY_UNKNOWN_TRANSPARENT: u32 = -3i32 as u32;
 /// Deepest subdivision used (4^7 = 16384 micro-triangles, 4 KiB per triangle).
-const MAX_LEVEL: u32 = 7;
+pub const MAX_LEVEL: u32 = 7;
 /// Aim for micro-triangles of about this many texels.
 const TEXELS_PER_MICRO: f64 = 16.;
 /// Upper bound on one mesh's OMM data; deeper levels are dropped until it fits.
@@ -161,6 +161,19 @@ pub fn build(
     rgba: &[u8],
     cutoff: f32,
 ) -> Option<Micromaps> {
+    build_to(uvs, width, height, rgba, cutoff, MAX_LEVEL)
+}
+
+/// `build` with no micromap deeper than `max_level` (at least 1; a device's 4-state limit).
+pub fn build_to(
+    uvs: &[[f32; 2]],
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    cutoff: f32,
+    max_level: u32,
+) -> Option<Micromaps> {
+    let max_level = max_level.clamp(1, MAX_LEVEL);
     let (w, h) = (width as usize, height as usize);
     if w == 0 || h == 0 || rgba.len() < w * h * 4 || !uvs.len().is_multiple_of(3) {
         return None;
@@ -182,10 +195,10 @@ pub fn build(
                 * 0.5
                 * (w * h) as f64;
             let micro = (area / TEXELS_PER_MICRO).max(1.);
-            ((micro.log2() / 2.).ceil() as u32).clamp(1, MAX_LEVEL)
+            ((micro.log2() / 2.).ceil() as u32).clamp(1, max_level)
         })
         .collect();
-    let mut cap = MAX_LEVEL;
+    let mut cap = max_level;
     while cap > 1
         && levels
             .iter()
@@ -386,6 +399,18 @@ mod tests {
             }
         }
         assert!(settled > unknown, "{settled} settled, {unknown} unknown");
+    }
+
+    /// A level limit caps every micromap and changes nothing else.
+    #[test]
+    fn level_limit() {
+        let rgba = map(256, 256, |x, _| if x < 117 { 0 } else { 255 });
+        let uv = [[0.05f32, 0.05], [0.95, 0.05], [0.05, 0.95]];
+        let full = build(&uv, 256, 256, &rgba, 0.5).unwrap();
+        assert!(full.descs.iter().all(|d| d.1 > 3));
+        let capped = build_to(&uv, 256, 256, &rgba, 0.5, 3).unwrap();
+        assert!(!capped.descs.is_empty() && capped.descs.iter().all(|d| d.1 == 3));
+        assert_eq!(capped.index.len(), full.index.len());
     }
 
     #[test]

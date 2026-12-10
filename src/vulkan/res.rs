@@ -647,18 +647,83 @@ impl Device {
         }
     }
 
-    /// Builds the opacity micromap array of `maps` (`omm::build`: 4-state micromaps, as
-    /// D3D12's `omm_blas`) and waits. Needs `Device::micromap`.
+    /// A device-local buffer holding `parts`, each at a 256-byte aligned device address (the
+    /// micromap build's inputs need it), copied through a staging buffer (waits). Returns the
+    /// buffer and the parts' addresses.
+    pub unsafe fn upload_aligned(
+        &self,
+        parts: &[&[u8]],
+        usage: vk::BufferUsageFlags,
+    ) -> Result<(Buffer, Vec<u64>)> {
+        unsafe {
+            let padded = |p: &[u8]| (p.len() as u64).next_multiple_of(256);
+            // 256 bytes of slack: the buffer's own address need not be aligned.
+            let size = parts.iter().map(|p| padded(p)).sum::<u64>() + 256;
+            let dst = self.buffer(size, usage, false)?;
+            let mut bytes = vec![0u8; size as usize];
+            let mut at = dst.address.next_multiple_of(256) - dst.address;
+            let mut addresses = vec![];
+            for p in parts {
+                bytes[at as usize..at as usize + p.len()].copy_from_slice(p);
+                addresses.push(dst.address + at);
+                at += padded(p);
+            }
+            let copied = self
+                .buffer(size, vk::BufferUsageFlags::TRANSFER_SRC, true)
+                .and_then(|staging| {
+                    let region = [vk::BufferCopy::default().size(size)];
+                    let done = self.write(&staging, 0, &bytes).and_then(|_| {
+                        self.one_shot(|cmd| {
+                            self.device
+                                .cmd_copy_buffer(cmd, staging.handle, dst.handle, &region)
+                        })
+                    });
+                    self.free_buffer(staging);
+                    done
+                });
+            if let Err(e) = copied {
+                self.free_buffer(dst);
+                return Err(e);
+            }
+            Ok((dst, addresses))
+        }
+    }
+
+    /// Builds the opacity micromap array of `maps` (`omm::build_to`: 4-state micromaps, as
+    /// D3D12's `omm_blas`) and waits. Needs `Device::micromap`. On an error, everything it made
+    /// is freed.
     pub unsafe fn build_micromap(&self, maps: &crate::omm::Micromaps) -> Result<Micromap> {
+        /// Frees the build's temporary buffers whatever happens, and the micromap unless it
+        /// was handed out.
+        struct Made<'a> {
+            d: &'a Device,
+            buffers: Vec<Buffer>,
+            micromap: Option<Micromap>,
+        }
+        impl Drop for Made<'_> {
+            fn drop(&mut self) {
+                unsafe {
+                    for b in self.buffers.drain(..) {
+                        self.d.free_buffer(b);
+                    }
+                    if let Some(m) = self.micromap.take() {
+                        self.d.free_micromap(m);
+                    }
+                }
+            }
+        }
         unsafe {
             let fp = self
                 .micromap
                 .as_ref()
                 .context("opacity micromaps are off")?
                 .fp();
+            let mut made = Made {
+                d: self,
+                buffers: vec![],
+                micromap: None,
+            };
             let format = vk::OpacityMicromapFormatEXT::TYPE_4_STATE.as_raw() as u32;
-            let input = vk::BufferUsageFlags::MICROMAP_BUILD_INPUT_READ_ONLY_EXT;
-            let data = self.upload(&maps.data, input)?;
             // VkMicromapTriangleEXT: data offset (u32), level (u16), format (u16): 8 bytes, the
             // same layout as D3D12's OMM descs.
             let tris: Vec<u32> = maps
@@ -666,12 +731,11 @@ impl Device {
                 .iter()
                 .flat_map(|&(offset, level)| [offset, level | format << 16])
                 .collect();
-            let tris = self.upload(bytemuck::cast_slice(&tris), input)?;
-            if !(data.address.is_multiple_of(256) && tris.address.is_multiple_of(256)) {
-                self.free_buffer(data);
-                self.free_buffer(tris);
-                anyhow::bail!("micromap inputs not 256-byte aligned");
-            }
+            let (inputs, at) = self.upload_aligned(
+                &[&maps.data, bytemuck::cast_slice(&tris)],
+                vk::BufferUsageFlags::MICROMAP_BUILD_INPUT_READ_ONLY_EXT,
+            )?;
+            made.buffers.push(inputs);
             let usage: Vec<vk::MicromapUsageEXT> = maps
                 .histogram()
                 .into_iter()
@@ -703,7 +767,7 @@ impl Device {
                 false,
             )?;
             let mut handle = vk::MicromapEXT::null();
-            (fp.create_micromap_ext)(
+            let created = (fp.create_micromap_ext)(
                 self.device.handle(),
                 &vk::MicromapCreateInfoEXT::default()
                     .buffer(buffer.handle)
@@ -712,35 +776,34 @@ impl Device {
                 std::ptr::null(),
                 &mut handle,
             )
-            .result()?;
+            .result();
+            if let Err(e) = created {
+                self.free_buffer(buffer);
+                return Err(e.into());
+            }
+            made.micromap = Some(Micromap { handle, buffer });
             // Scratch addresses must be aligned (256 covers every driver's minimum).
             let scratch = self.buffer(
                 sizes.build_scratch_size + 256,
                 vk::BufferUsageFlags::STORAGE_BUFFER,
                 false,
             )?;
+            let scratch_address = scratch.address.next_multiple_of(256);
+            made.buffers.push(scratch);
             info = info
                 .dst_micromap(handle)
                 .data(vk::DeviceOrHostAddressConstKHR {
-                    device_address: data.address,
+                    device_address: at[0],
                 })
                 .scratch_data(vk::DeviceOrHostAddressKHR {
-                    device_address: scratch.address.next_multiple_of(256),
+                    device_address: scratch_address,
                 })
                 .triangle_array(vk::DeviceOrHostAddressConstKHR {
-                    device_address: tris.address,
+                    device_address: at[1],
                 })
                 .triangle_array_stride(8);
-            let built = self.one_shot(|cmd| (fp.cmd_build_micromaps_ext)(cmd, 1, &info));
-            for b in [data, tris, scratch] {
-                self.free_buffer(b);
-            }
-            let micromap = Micromap { handle, buffer };
-            if let Err(e) = built {
-                self.free_micromap(micromap);
-                return Err(e);
-            }
-            Ok(micromap)
+            self.one_shot(|cmd| (fp.cmd_build_micromaps_ext)(cmd, 1, &info))?;
+            Ok(made.micromap.take().expect("created above"))
         }
     }
 

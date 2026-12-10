@@ -57,12 +57,15 @@ struct Scene {
 }
 
 /// A mesh's BLAS, its range in the mesh vertex buffer, and the micromap array its triangles
-/// link to (alpha-tested meshes, `plan::visible_meshes`), which must outlive it.
+/// link to (alpha-tested meshes, `plan::visible_meshes`), which must outlive it. The base map
+/// is kept too, as on D3D12: the BLAS key holds its address, which must not be reused by
+/// another map while this BLAS can still match it.
 struct MeshBlas {
     accel: Accel,
     first: u32,
     count: usize,
     omm: Option<Micromap>,
+    _map: Option<std::sync::Arc<crate::mesh::Map>>,
 }
 
 impl Device {
@@ -91,8 +94,10 @@ unsafe fn omm_blas(
     unsafe {
         let ty = vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL;
         let n = count as u32;
-        let Some(mut maps) = crate::omm::build(uvs, map.width, map.height, &map.rgba, cutoff)
-            .filter(|m| m.index.len() == count)
+        let level = d.micromap_level;
+        let Some(mut maps) =
+            crate::omm::build_to(uvs, map.width, map.height, &map.rgba, cutoff, level)
+                .filter(|m| m.index.len() == count)
         else {
             let plain = triangles(address, n, false);
             return Ok((d.build_accel(fns, ty, &[plain], &[n], true)?, None));
@@ -832,6 +837,7 @@ impl Gpu {
                         first,
                         count,
                         omm,
+                        _map: v.omm.as_ref().map(|(map, _)| map.clone()),
                     };
                     if compact {
                         fresh.push((key, m));
@@ -845,16 +851,24 @@ impl Gpu {
                 // Compaction copies each BLAS; a compacted copy links the same micromaps.
                 let (rest, accels): (Vec<_>, Vec<_>) = fresh
                     .into_iter()
-                    .map(|(key, m)| ((key, m.first, m.count, m.omm), m.accel))
+                    .map(|(key, m)| ((key, m.first, m.count, m.omm, m._map), m.accel))
                     .unzip();
-                for ((key, first, count, omm), accel) in
-                    rest.into_iter().zip(d.compact_accels(fns, accels)?)
-                {
+                let compacted = match d.compact_accels(fns, accels) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        for omm in rest.into_iter().filter_map(|r| r.3) {
+                            d.free_micromap(omm);
+                        }
+                        return Err(e);
+                    }
+                };
+                for ((key, first, count, omm, map), accel) in rest.into_iter().zip(compacted) {
                     let m = MeshBlas {
                         accel,
                         first,
                         count,
                         omm,
+                        _map: map,
                     };
                     sc.mesh_blas.insert(key, m);
                 }

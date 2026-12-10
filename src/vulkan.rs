@@ -75,6 +75,9 @@ pub struct Device {
     /// `VK_EXT_opacity_micromap` is on: alpha-tested meshes get micromaps (`Gpu::rebuild_scene`,
     /// as D3D12's `omm_blas`). Off where the device lacks it, or with `CAUSTICA_NO_OMM=1`.
     pub micromap: Option<ext::opacity_micromap::Device>,
+    /// The deepest 4-state micromap level `micromap` builds: the device's limit, at most
+    /// `omm::MAX_LEVEL`.
+    pub micromap_level: u32,
 }
 
 /// What tracing needs on top of what displaying needs; a device without them still opens,
@@ -211,6 +214,26 @@ impl Device {
                         );
                         f.micromap != 0
                     };
+                // The deepest 4-state subdivision the device builds; `omm::build_to` caps there.
+                let micromap_level = if omm {
+                    let mut p = vk::PhysicalDeviceOpacityMicromapPropertiesEXT::default();
+                    instance.get_physical_device_properties2(
+                        phys,
+                        &mut vk::PhysicalDeviceProperties2::default().push_next(&mut p),
+                    );
+                    p.max_opacity4_state_subdivision_level
+                        .min(crate::omm::MAX_LEVEL)
+                } else {
+                    0
+                };
+                if omm && micromap_level < 1 {
+                    eprintln!("vulkan: opacity micromaps off (no 4-state subdivision levels)");
+                } else if omm && micromap_level < crate::omm::MAX_LEVEL {
+                    eprintln!(
+                        "vulkan: opacity micromaps capped at subdivision level {micromap_level}"
+                    );
+                }
+                let omm = omm && micromap_level >= 1;
                 if omm {
                     extensions.push(ext::opacity_micromap::NAME.as_ptr());
                 }
@@ -314,7 +337,10 @@ impl Device {
                 let device = instance
                     .create_device(phys, &info, None)
                     .context("vkCreateDevice")?;
-                let micromap = omm.then(|| ext::opacity_micromap::Device::new(&instance, &device));
+                let micromap = omm.then(|| {
+                    let fns = ext::opacity_micromap::Device::new(&instance, &device);
+                    (fns, micromap_level)
+                });
                 Ok((
                     phys,
                     family,
@@ -342,6 +368,7 @@ impl Device {
                 };
             let queue = device.get_device_queue(family, 0);
             let memory = instance.get_physical_device_memory_properties(phys);
+            let (micromap, micromap_level) = micromap.unzip();
             Ok((
                 Self {
                     entry,
@@ -358,6 +385,7 @@ impl Device {
                     hdr_metadata,
                     ray_tracing,
                     micromap,
+                    micromap_level: micromap_level.unwrap_or(0),
                 },
                 surface,
             ))

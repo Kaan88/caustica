@@ -108,9 +108,9 @@ pub struct VisibleMesh {
     pub omm: Option<(std::sync::Arc<crate::mesh::Map>, f32)>,
 }
 
-/// The visible triangle-mesh objects. With `omm` (D3D12 opacity micromaps on), an alpha-tested
-/// object whose material needs no other per-candidate test gets a micromap BLAS, keyed by
-/// mesh, base map and cutoff.
+/// The visible triangle-mesh objects. With `omm` (opacity micromaps on, either renderer), an
+/// alpha-tested object whose material needs no other per-candidate test gets a micromap BLAS,
+/// keyed by mesh, base map and cutoff.
 pub fn visible_meshes(s: &Settings, packed: &[PackedMaterial], omm: bool) -> Vec<VisibleMesh> {
     let omm_of = |i: usize, o: &crate::scene::Object, key: &str| {
         if !omm || !o.material.texture.is_empty() {
