@@ -30,9 +30,20 @@ static void exe_dir_utf8(char* path) {
 #include "xess/xess_vk.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
-// CAUSTICA_NGX_LOG=1: NGX's own verbose log on stderr, as ngx.cpp.
+// CAUSTICA_NGX_LOG (set, not empty and not 0): NGX's own verbose log on stderr, as ngx.cpp.
 static void NVSDK_CONV ngx_log(const char* m, NVSDK_NGX_Logging_Level, NVSDK_NGX_Feature f) { fprintf(stderr, "NGX[%d] %s", (int)f, m); fflush(stderr); }
+static bool ngx_log_on() {
+#ifdef _WIN32
+    // Not getenv, which MSVC flags as unsafe (C4996).
+    char v[8] = {}; DWORD n = GetEnvironmentVariableA("CAUSTICA_NGX_LOG", v, sizeof v);
+    return n >= sizeof v || (n > 0 && strcmp(v, "0") != 0);
+#else
+    const char* v = getenv("CAUSTICA_NGX_LOG");
+    return v && *v && strcmp(v, "0") != 0;
+#endif
+}
 
 struct VkImageRef { VkImage image; VkImageView view; VkFormat format; unsigned width, height; };
 
@@ -133,7 +144,7 @@ unsigned caustica_ngxvk_init(VkInstance instance, VkPhysicalDevice phys, VkDevic
     NgxVk* n = new NgxVk; n->device = device;
     wchar_t path[MAX_PATH]; exe_dir(path);
     const wchar_t* paths[] = {path}; NVSDK_NGX_FeatureCommonInfo info = {}; info.PathListInfo.Path = paths; info.PathListInfo.Length = 1;
-    if (getenv("CAUSTICA_NGX_LOG")) { info.LoggingInfo.LoggingCallback = ngx_log; info.LoggingInfo.MinimumLoggingLevel = NVSDK_NGX_LOGGING_LEVEL_VERBOSE; }
+    if (ngx_log_on()) { info.LoggingInfo.LoggingCallback = ngx_log; info.LoggingInfo.MinimumLoggingLevel = NVSDK_NGX_LOGGING_LEVEL_VERBOSE; }
     // The app's own identifier, the same as the D3D12 bridge's.
     auto r = NVSDK_NGX_VULKAN_Init_with_ProjectID("e9641daa-48c9-4e65-a593-c3a11259bb40", NVSDK_NGX_ENGINE_TYPE_CUSTOM, "0.1.0", path, instance, phys, device, gipa, gdpa, &info, NVSDK_NGX_Version_API);
     if (NVSDK_NGX_FAILED(r)) { delete n; return r; } n->initialized = true;

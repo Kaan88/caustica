@@ -1,4 +1,8 @@
-use std::{env, path::PathBuf, process::Command};
+use std::{
+    env,
+    path::{Path, PathBuf},
+    process::Command,
+};
 include!("src/shader_entries.rs");
 fn main() {
     println!("cargo:rerun-if-changed=shaders");
@@ -186,12 +190,7 @@ fn main() {
     let ffmpeg = PathBuf::from("vendor/ffmpeg/ffmpeg.exe");
     if ffmpeg.exists() {
         let exe_dir = profile_dir(&PathBuf::from(env::var_os("OUT_DIR").unwrap()));
-        let target = exe_dir.join("ffmpeg.exe");
-        let stale = std::fs::metadata(&target).and_then(|m| m.modified()).ok()
-            < std::fs::metadata(&ffmpeg).and_then(|m| m.modified()).ok();
-        if stale {
-            std::fs::copy(&ffmpeg, &target).expect("copy ffmpeg.exe");
-        }
+        runtime_copy(&ffmpeg, &exe_dir.join("ffmpeg.exe"));
     }
     println!("cargo:rerun-if-changed=bridge");
     cc::Build::new()
@@ -228,28 +227,14 @@ fn main() {
         "vendor/xess/bin/libxess.dll",
     ] {
         let source = PathBuf::from(source);
-        let dll = source.file_name().unwrap();
-        println!("cargo:rerun-if-changed={}", source.display());
-        let dest = destination.join(dll);
-        let bytes = std::fs::read(&source).expect("Read NVIDIA runtime");
-        if std::fs::read(&dest).ok().as_deref() != Some(bytes.as_slice()) {
-            std::fs::write(dest, bytes).expect(
-                "Copy NVIDIA runtime next to executable; close any running app using an older DLL",
-            );
-        }
+        runtime_copy(&source, &destination.join(source.file_name().unwrap()));
     }
     // Track 20: the D3D12 Agility SDK runtime (Shader Model 6.9, SER) in D3D12\ beside the
     // exe, found through the D3D12SDKVersion / D3D12SDKPath exports (src/main.rs).
     std::fs::create_dir_all(destination.join("D3D12")).expect("Create the D3D12 folder");
     for dll in ["D3D12Core.dll", "d3d12SDKLayers.dll"] {
         let source = PathBuf::from("vendor/agility").join(dll);
-        println!("cargo:rerun-if-changed={}", source.display());
-        let dest = destination.join("D3D12").join(dll);
-        let bytes = std::fs::read(&source).expect("Read the Agility SDK (tools/setup.ps1)");
-        if std::fs::read(&dest).ok().as_deref() != Some(bytes.as_slice()) {
-            std::fs::write(dest, bytes)
-                .expect("Copy the Agility SDK; close any running app using an older DLL");
-        }
+        runtime_copy(&source, &destination.join("D3D12").join(dll));
     }
     println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
     println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
@@ -452,21 +437,14 @@ fn linux_upscalers(out: &std::path::Path) {
         {
             continue;
         }
-        println!("cargo:rerun-if-changed={}", source.display());
-        let dest = destination.join(&name);
-        let fresh = std::fs::metadata(&dest).map(|m| m.len()).ok()
-            == std::fs::metadata(&source).map(|m| m.len()).ok();
-        if !fresh {
-            std::fs::copy(&source, &dest).expect("copy the DLSS runtime next to the exe");
-        }
+        runtime_copy(&source, &destination.join(&name));
     }
 }
 
 /// Copies the OIDN CPU device's libraries (vendor/oidn, tools/setup.ps1 / setup.sh) beside the exe.
 /// Windows: the four DLLs. Linux: the versioned `.so` files, not the symlinks (the loader opens
-/// them by file name). A copy that is already the same size is left alone: a running app locks
-/// its DLLs.
-fn oidn_runtime(destination: &std::path::Path, windows: bool) {
+/// them by file name). See `runtime_copy`.
+fn oidn_runtime(destination: &Path, windows: bool) {
     let dir = PathBuf::from("vendor/oidn").join(if windows { "windows/bin" } else { "linux/lib" });
     println!("cargo:rerun-if-changed={}", dir.display());
     let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -482,51 +460,100 @@ fn oidn_runtime(destination: &std::path::Path, windows: bool) {
         if is_link || !source.is_file() {
             continue;
         }
-        let name = source.file_name().unwrap();
-        let dest = destination.join(name);
-        let same = std::fs::metadata(&dest).map(|m| m.len()).ok()
-            == std::fs::metadata(&source).map(|m| m.len()).ok();
-        if !same {
-            std::fs::copy(&source, &dest).expect("copy OIDN next to the exe");
-        }
+        runtime_copy(&source, &destination.join(source.file_name().unwrap()));
     }
 }
 
-/// The Cargo profile folder the exe lands in (`target/<profile>`), where the runtime DLLs go:
-/// the parent of the nearest `build` folder above `OUT_DIR`. Cargo 1.100 put `OUT_DIR` one level
-/// deeper (`build/<package>/<hash>/out`, was `build/<package>-<hash>/out`), so a fixed number
-/// of levels up sent every DLL into `build/` and the exe failed to start.
+/// The Cargo profile folder the exe lands in (`<target-dir>/<profile>`), where the runtime DLLs
+/// go. Cargo 1.100 put `OUT_DIR` one level deeper (`build/<package>/<hash>/out`, was
+/// `build/<package>-<hash>/out`), so it is found as the parent of the nearest `build` folder
+/// above `OUT_DIR`, not a fixed number of levels up.
 ///
-/// With `build.build-dir` set (this machine's `~/.cargo/config.toml` sends it to `D:\cargo-build`)
-/// `OUT_DIR` sits in the build dir while the exe still lands in `<target-dir>/<profile>`: the
-/// DLLs then went to the build dir, D3D12 found no Agility SDK and NGX no DLSS runtimes. The
-/// target dir is `CARGO_TARGET_DIR` (relative to the manifest, where cargo is run from here) or
-/// `target`.
-fn profile_dir(out: &std::path::Path) -> PathBuf {
-    let profile = out
-        .ancestors()
-        .find(|a| a.file_name().is_some_and(|n| n == "build"))
-        .and_then(std::path::Path::parent)
-        .expect("Cargo profile directory")
-        .to_path_buf();
-    let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    // `target` and `target/validation` share one build dir: switching between them must rerun
-    // this script, or the second gets no DLLs.
-    println!("cargo:rerun-if-env-changed=CARGO_TARGET_DIR");
-    let target = env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .map_or_else(|| manifest.join("target"), |d| manifest.join(d));
-    if profile.starts_with(&target) {
-        return profile;
+/// That folder is the exe's own unless `build.build-dir` moves the build elsewhere (this
+/// machine's `~/.cargo/config.toml` sends it to `D:\cargo-build`). Cargo holds its artifact lock
+/// (`.cargo-artifact-lock`, and `.cargo-lock`, which older cargo has alone) in the exe's folder, and a separate build
+/// dir has only `.cargo-build-lock`, so a folder without either is a build dir. The exe's folder
+/// is then `CARGO_TARGET_DIR` or `CARGO_BUILD_TARGET_DIR` (relative to the manifest, where cargo
+/// is run from here) or `target`, plus the profile. A `--target-dir` flag or a `build.target-dir`
+/// config is invisible to a build script: with a separate build dir, give the target dir
+/// through one of those variables instead (a warning says so).
+fn profile_dir(out: &Path) -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let profile = out
+            .ancestors()
+            .find(|a| a.file_name().is_some_and(|n| n == "build"))
+            .and_then(Path::parent)
+            .expect("Cargo profile directory")
+            .to_path_buf();
+        if [".cargo-artifact-lock", ".cargo-lock"]
+            .iter()
+            .any(|lock| profile.join(lock).exists())
+        {
+            return profile;
+        }
+        // `target` and `target/validation` share one build dir: switching between them must
+        // rerun this script, or the second gets no DLLs.
+        let vars = ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"];
+        for var in vars {
+            println!("cargo:rerun-if-env-changed={var}");
+        }
+        let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+        let mut dir = vars
+            .iter()
+            .find_map(env::var_os)
+            .map_or_else(|| manifest.join("target"), |d| manifest.join(d));
+        // `<profile>` or, cross-compiling, `<triple>/<profile>`, as below the build dir.
+        if let Some(triple) = env::var_os("TARGET")
+            && profile.parent().and_then(|p| p.file_name()) == Some(triple.as_os_str())
+        {
+            dir.push(triple);
+        }
+        dir.push(profile.file_name().expect("Cargo profile name"));
+        if !dir.join(".cargo-artifact-lock").exists() {
+            println!(
+                "cargo:warning=the runtime DLLs go to {}, which this build doesn't look like it \
+                 writes to: with a separate build dir, give the target dir through \
+                 CARGO_TARGET_DIR, not --target-dir or build.target-dir",
+                dir.display()
+            );
+        }
+        std::fs::create_dir_all(&dir).expect("Create the exe's folder");
+        dir
+    })
+    .clone()
+}
+
+/// Copies a runtime beside the exe: rewrites it only when the bytes differ, gives the copy the
+/// source's modification time and has cargo watch both. With a separate build dir, deleting only
+/// the target folder keeps this script's output, so the script would not rerun and the exe would
+/// come back without its DLLs; a missing copy now reruns it. A copy with the source's time never
+/// counts as changed, so nothing reruns otherwise. A running app locks its DLLs: a copy already
+/// the same size and time is not opened, and failing to set the time of an identical one is
+/// harmless (the script runs again on the next build).
+fn runtime_copy(source: &Path, dest: &Path) {
+    println!("cargo:rerun-if-changed={}", source.display());
+    println!("cargo:rerun-if-changed={}", dest.display());
+    let meta = std::fs::metadata(source)
+        .unwrap_or_else(|e| panic!("{}: {e} (tools/setup)", source.display()));
+    let time = meta.modified().ok();
+    let copy = std::fs::metadata(dest).ok();
+    if copy.is_some_and(|c| c.len() == meta.len() && c.modified().ok() == time) {
+        return;
     }
-    // `<profile>` or, cross-compiling, `<triple>/<profile>`, as below the build dir.
-    let mut dir = target;
-    if let Some(triple) = env::var_os("TARGET")
-        && profile.parent().and_then(|p| p.file_name()) == Some(triple.as_os_str())
-    {
-        dir.push(triple);
+    let bytes = std::fs::read(source).unwrap_or_else(|e| panic!("{}: {e}", source.display()));
+    if std::fs::read(dest).ok().as_deref() != Some(bytes.as_slice()) {
+        std::fs::write(dest, bytes).unwrap_or_else(|e| {
+            panic!(
+                "copy {} beside the exe: {e}; close any running app using an older copy",
+                source.display()
+            )
+        });
     }
-    dir.push(profile.file_name().expect("Cargo profile name"));
-    std::fs::create_dir_all(&dir).expect("Create the exe's folder");
-    dir
+    if let Some(time) = time {
+        let _ = std::fs::File::options()
+            .write(true)
+            .open(dest)
+            .and_then(|f| f.set_modified(time));
+    }
 }
