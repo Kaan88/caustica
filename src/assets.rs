@@ -480,13 +480,15 @@ pub fn extract_maps(zip_path: &Path, dir: &Path) -> Result<usize> {
     let mut count = 0;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
-        let Some(name) = Path::new(entry.name())
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
+        // Entries with `..`, absolute or otherwise unsafe paths yield None and are skipped.
+        let Some(name) = entry
+            .enclosed_name()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
         else {
             continue;
         };
-        if !entry.is_file() || !wanted_from_zip(&name) {
+        // Never write symlinks; only the file name is used, so paths can't escape `dir`.
+        if !entry.is_file() || entry.is_symlink() || !wanted_from_zip(&name) {
             continue;
         }
         let mut out = std::fs::File::create(dir.join(safe_relative(&name)?))?;
