@@ -38,11 +38,13 @@ GPU's --integrator; a scene file's integrator is overridden either way), and --r
 the scenes measured when the reference was written. --backend picks the GPU side's renderer (the
 CPU side never uses one); with it the GPU capture's name carries the backend, so both renderers can
 share one --out. --reuse-cpu takes a CPU capture already in --out instead of rendering it again
-(the CPU reference is deterministic, so the same switches give the same image). Nothing checks that
-the earlier run used the same switches (size, spp, integrator, --set): give each set its own --out.
-The dropped count is then not shown.
+(the CPU reference is deterministic, so the same switches give the same image), but only when its
+sidecar (<capture>.args.json, written after each CPU render) holds the same exe and the same
+switches: scene, size, filter, spp, integrator, time and every --set. Otherwise it renders again.
+A reused capture's dropped count is not shown.
 """
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -169,11 +171,30 @@ def main():
         # shrinking per frame), so the CPU takes the GPU's frames: same --spp, and the same
         # frame count needs --cpu-spp equal to --gpu-spp.
         frames_cpu = ['--spp', str(per)] if cpu_integrator == 2 else []
-        if a.reuse_cpu and os.path.exists(cpu):
+        cpu_args = [*scene_args(name), *size, *when, *frames_cpu, *cpu_extra,
+                    '--set', f'integrator={cpu_integrator}', '--set', f'firefly={a.firefly}', '--reference', str(a.cpu_spp)]
+        # What the CPU capture was made from: the switches and the exe (a rebuilt exe can render
+        # differently). --reuse-cpu takes the capture only on an exact match.
+        stat = os.stat(a.exe)
+        made_from = {'exe': a.exe, 'exe_size': stat.st_size, 'exe_mtime': stat.st_mtime, 'args': cpu_args}
+        sidecar = cpu + '.args.json'
+        same = False
+        if a.reuse_cpu and os.path.exists(cpu) and os.path.exists(sidecar):
+            try:
+                with open(sidecar, encoding='utf-8') as f:
+                    same = json.load(f) == made_from
+            except (OSError, ValueError):
+                same = False
+        if same:
             code, out = 0, ''
+            print(f'{name:28} (reusing the CPU capture)', file=sys.stderr)
         else:
-            code, out = run([a.exe, *scene_args(name), *size, *when, *frames_cpu, *cpu_extra,
-                             '--set', f'integrator={cpu_integrator}', '--set', f'firefly={a.firefly}', '--reference', str(a.cpu_spp), '--capture', cpu])
+            if os.path.exists(sidecar):
+                os.remove(sidecar)
+            code, out = run([a.exe, *cpu_args, '--capture', cpu])
+            if code == 0:
+                with open(sidecar, 'w', encoding='utf-8') as f:
+                    json.dump(made_from, f)
         if code != 0:
             why = out.strip().splitlines()[-1] if out.strip() else f'exit {code}'
             print(f'{name:28} SKIP  {why[:110]}')

@@ -22,18 +22,23 @@ fairy-lights, one BDPT scene (veach-ajar), one photon-mapping scene (cornell-cau
 integrator 2), one spectral scene (blackbody-forge) and one HDRI scene (hdri-noon-spheres).
 Sponza and the HDRI scene need tools/fetch_assets.ps1. Exits 1 if any scene fails.
 
---all takes every scene file of every pack folder instead (scenes/<pack>/*.json, each at its own
-settings and integrator; the self-test's catalogue), by path. A run that takes longer than
---timeout seconds fails its scene. --set key=json goes to both renderers for every scene.
+--all takes every scene file of every pack folder instead (each scenes/<pack>/ with a pack.json;
+each scene at its own settings and integrator; the self-test's catalogue), by path. A run that
+takes longer than --timeout seconds fails its scene (its whole process tree is killed). --set
+key=json goes to both renderers for every scene. A failed run's full output is kept beside its
+capture as <scene>.<backend>.log, and the table shows its panic line when there is one.
 
 Scenes in PINNED are compared with switches that take out a difference below our code (engine-notes
 "D3D12 phase-out", image parity): sponza-cloth reads its textures at mip 0, since the GPU's mip
 and anisotropic filtering return slightly different texels through D3D12 and Vulkan from the same
 images, sampler and gradients, which its near curtain, seen edge-on, turns into a 4 % block.
+--no-pin compares them as shipped (the re-check after a driver update).
 """
 import argparse
+import glob
 import os
 import re
+import signal
 import subprocess
 import sys
 
@@ -67,12 +72,14 @@ FIELDS = ('gpu_ms_mean', 'trace_ms_mean', 'reconstruct_ms_mean', 'frame_ms_mean'
 
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PACKS = ('builtin', 'generated', 'meshes', 'environments', 'materials')
 
 
 def catalogue(root):
-    """Every scene file of every pack folder, as paths relative to the repo root."""
-    return [f'scenes/{pack}/{f}' for pack in PACKS
+    """Every scene file of every pack folder (a scenes/ folder with a pack.json), as paths
+    relative to the repo root."""
+    packs = sorted(os.path.basename(os.path.dirname(p))
+                   for p in glob.glob(os.path.join(root, 'scenes', '*', 'pack.json')))
+    return [f'scenes/{pack}/{f}' for pack in packs
             for f in sorted(os.listdir(os.path.join(root, 'scenes', pack)))
             if f.endswith('.json') and f != 'pack.json']
 
@@ -87,13 +94,40 @@ def stem_of(name):
     return os.path.splitext(os.path.basename(name))[0] if name.endswith('.json') else name.replace(':', '-')
 
 
+def kill_tree(proc):
+    """Kills `proc` and every process it started (its own process group on Linux)."""
+    if os.name == 'nt':
+        subprocess.run(['taskkill', '/T', '/F', '/PID', str(proc.pid)], capture_output=True)
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
 def run(cmd, timeout=None):
+    if os.name == 'nt':
+        group = {'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0)}
+    else:
+        group = {'start_new_session': True}
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **group)
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
-                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
+        kill_tree(proc)
+        try:
+            # Bounded: a child that inherited the pipes and outlived the kill can't hang the run.
+            proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
         return -1, f'timed out after {timeout} s'
-    return r.returncode, r.stdout + r.stderr
+    return proc.returncode, out + err
+
+
+def failure(out):
+    """The line that says why a run failed: its panic message if it has one, else its last line."""
+    lines = out.strip().splitlines()
+    return next((l for l in lines if 'panicked' in l), lines[-1] if lines else '(no output)')
 
 
 def timings(out, backend):
@@ -114,10 +148,11 @@ def compressed(a):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--exe', default=os.path.join('target', 'validation', 'release', 'caustica.exe'))
-    p.add_argument('--scenes', default=','.join(DEFAULT), help='comma-separated; preset:N, a scene name or a path')
+    p.add_argument('--scenes', help='comma-separated; preset:N, a scene name or a path (default: the fixed list)')
     p.add_argument('--all', action='store_true', help='every scene file of every pack folder')
     p.add_argument('--timeout', type=float, default=900, help='seconds per run before the scene fails')
     p.add_argument('--set', action='append', default=[], help='key=json for both renderers (repeatable)')
+    p.add_argument('--no-pin', action='store_true', help="leave out PINNED's per-scene comparison switches")
     p.add_argument('--size', default='960x600')
     p.add_argument('--frames', type=int, default=256)
     p.add_argument('--spp', type=int, default=4)
@@ -139,12 +174,14 @@ def main():
     if a.rr:
         header += '  ' + '  '.join(f'{b + " RR gpu":>12}' for b in BACKENDS)
     print(header, flush=True)
+    if a.all and a.scenes:
+        print('note: --all given, so --scenes is ignored', file=sys.stderr)
     names = catalogue(ROOT) if a.all \
-        else [s for s in a.scenes.split(',') if s]
+        else [s for s in (a.scenes or ','.join(DEFAULT)).split(',') if s]
     failed = 0
     for name in names:
         stem = label = stem_of(name)
-        extra = DEFAULT.get(name, []) + PINNED.get(stem, [])
+        extra = DEFAULT.get(name, []) + ([] if a.no_pin else PINNED.get(stem, []))
         if not name.endswith('.json'):
             label = name
         images, times, why = {}, {}, ''
@@ -153,8 +190,10 @@ def main():
             code, out = run([a.exe, f'--{b}', *scene_args(name), *common, *extra, '--no-rr', '--raw',
                              '--scale', '1', '--spp', str(a.spp), '--samples', str(a.frames * a.spp),
                              '--frames', str(a.frames), '--capture', path], a.timeout)
-            t, err = timings(out, b) if code == 0 else (None, f'exit {code}: ' + (out.strip().splitlines() or [''])[-1][:110])
+            t, err = timings(out, b) if code == 0 else (None, f'exit {code}: ' + failure(out)[:110])
             if t is None:
+                with open(os.path.join(a.out, f'{stem}.{b}.log'), 'w', encoding='utf-8') as f:
+                    f.write(out)
                 why = f'{b}: {err}'
                 break
             times[b] = t

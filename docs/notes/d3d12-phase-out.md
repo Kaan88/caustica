@@ -193,7 +193,7 @@ Photon mapping fails the same five scenes on both renderers, with the same numbe
 
 **Every scene file (`backend_compare.py --all`), 170 files, 640 x 400, 64 frames x 4 spp:**
 - 166 passed the first time.
-- Three runs crashed while a cargo build ran beside them, and passed on a rerun: kaleidoscope-15 ("LLVM ERROR: out of memory" on D3D12), and beautiful-game and Sponza (a panic on Vulkan).
+- Three runs crashed while a cargo build ran beside them, and passed on a rerun: kaleidoscope-15 ("LLVM ERROR: out of memory" on D3D12), and beautiful-game and Sponza (a panic on Vulkan, exit 0xC0000409). The panic messages are lost: the tool kept only the last output line ("note: run with `RUST_BACKTRACE=1`…"), and the app writes no crash log. Memory pressure fits the timing but is not shown, so the panics are open in the roadmap. The tool now saves a failed run's output as `<scene>.<backend>.log` and prints its panic line.
 - fairy-lights failed one block (0.946) at 256 spp. At 2048 spp it passes (ratio 1.0000, z -0.61). The default list's old z 6.7 at 960 x 600 is noise too: at 4096 spp it is z 2.23.
 - So all 170 pass.
 
@@ -226,19 +226,22 @@ Some rows pass with little power at 256 spp, so they were rerun at 2048 spp (640
   - the `SampleGrad` gradients from the shared HLSL, with the ray-cone constants from the shared `Constants`.
 
   What differs is the hardware filter's answer through the two APIs. One unconfirmed candidate is the NVIDIA driver's per-API filtering optimisations (the control panel's trilinear and anisotropic sample optimisations).
-- **The comparison is fixed, not the renderer.** `backend_compare.py` compares sponza-cloth with `--set lod0_textures=true` (its `PINNED` table). At 960 x 600, 1024 spp it passes: 0.9997, z -0.90, worst block 1.0025, RMSE 2.21.
+- **The comparison is fixed, not the renderer.** `backend_compare.py` compares sponza-cloth with `--set lod0_textures=true` (its `PINNED` table; `--no-pin` leaves the pins out, for the re-check after a driver update). At 960 x 600, 1024 spp it passes: 0.9997, z -0.90, worst block 1.0025, RMSE 2.21.
 
 **Default list again (960 x 600, 1024 spp)**, from this exe: every ratio, z, worst block and RMSE equals the first comparison table's, Sponza's 0.9993 / -3.90 included.
 
 **Tools added:**
 - `backend_compare.py`:
-  - `--all` takes every pack file by path;
+  - `--all` takes every pack file by path (the packs are the `scenes/` folders with a `pack.json`);
+  - `--no-pin` leaves out `PINNED`;
+  - a timeout kills the whole process tree;
+  - a failed run's output is kept in `<scene>.<backend>.log`;
   - `--set key=json` goes to both renderers;
   - `--timeout` fails a hung scene;
   - `PINNED` holds per-scene comparison switches;
   - a pass count is printed at the end.
 - `oracle.py`:
-  - `--reuse-cpu` takes an existing CPU capture;
+  - `--reuse-cpu` takes an existing CPU capture, but only when its sidecar (`<capture>.args.json`) holds the same exe and switches;
   - with `--backend`, the GPU capture's name carries the backend, so both renderers can share one `--out`.
 
 **Checks.** `verify.ps1 -Release -Backend vulkan` passes with the validation layer on ("validation layer on (1.4.363)", no validation messages): 418 unit tests, 478 self-test frames, oracle 0.9996 / 1.0061 / 0.9861. `verify.ps1 -Release` (D3D12) passes, oracle 0.9993 / 1.0027 / 0.9816. Only Python tools and docs changed, so D3D12's output is as before.
