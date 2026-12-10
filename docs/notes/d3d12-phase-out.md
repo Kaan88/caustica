@@ -43,6 +43,63 @@ After the fixes (2026-11-17): `verify.ps1 -Release -Backend vulkan` passes, self
 
 The two renderers match within a few percent everywhere but DLSS RR on the still camera, 10 % worse on Vulkan (3.79 against 3.44; without the light rim it is 2.18 against 2.16, so most of the difference sits at the light's edge, where pre-exposure matters): the lead for the RR row of phase 1 ("pre-exposure unproven on Vulkan"). XeSS's still score being worse than bilinear is the same on both and older than the layout fix. These tables are no longer comparable with the README's older upscaler table (different code, references and metric revisions).
 
+## Phase 1, the RR row: the still-camera gap is inside NGX (2026-12-10)
+
+The lead was wrong. Vulkan hands DLSS RR the same inputs and parameters as D3D12, and NGX's own Vulkan path turns them into a different picture at the light's edge. That is NVIDIA's code, so it was measured and left alone (no workaround). Release exe, RTX 4070 Ti SUPER, driver 621.14, `nvngx_dlssd.dll` 310.9.16, RR preset F on both.
+
+What was checked, in order:
+- **Pre-exposure does not run in that test.** `upscale_quality.py` renders the Classic preset with manual exposure 1, so P = 1 and the scale passes are skipped. `CAUSTICA_PRE_EXPOSURE=0` gives a bit-identical Vulkan image.
+- **Pre-exposure on a night scene, where it does run.** This is the E5 starlight-field test: auto exposure, RR at scale 0.667, 640 x 480, 96 frames, the 200 brightest star pixels of a raw D3D12 reference, and the last 32 frames for flicker. P runs over the same range on both renderers, 2^13 to 2^22. The results agree:
+
+  | | D3D12 | Vulkan |
+  |---|---|---|
+  | mean linear luminance | 1.621e-8 | 1.621e-8 |
+  | star median ratio RR / reference | 0.774 | 0.788 |
+  | stars vanished (< 0.25) | 0 | 0 |
+  | median temporal CV of the stars | 0.057 | 0.052 |
+  | stars flickering (CV > 0.5) | 0 | 0 |
+  | mean frame difference | 0.00021 | 0.00020 |
+
+  With P forced to 1 the two also agree with each other: ratio 2.19 / 2.19, CV 0 and frame difference 0.00001, so RR's output is frozen there. That is E5's underflow and is no longer what the app runs.
+- **The RR inputs are the same.** Textures 0 (colour and alpha), 2 (normals and roughness), 3, 4 (albedos), 5 (depth), 6 (motion) and 7 (specular hit distance) were dumped on the frame of the RR call, after 1, 2, 3, 4 and 160 frames. They are equal within 4e-4. At frame 3 one pixel of colour is 0.03 off, a path that split on float rounding.
+- **The evaluate parameters are the same,** logged per call: size, jitter, reset, P, and the view and projection matrices. NVIDIA's D3D12 and Vulkan DLSSD helpers set the same keys. NGX's own log (`CAUSTICA_NGX_LOG=1`, below) shows the same creation on both: HDR 1, low-res MVs 1, jittered MVs 0, depth inverted 0, MaxPerf, DLUnified, preset F, the same snippet and the same internal resource plan.
+- **Runs are deterministic.** Repeated runs are bit-identical on each renderer, so the wall-clock frame time passed to NGX plays no part; `--no-vsync` changes nothing either.
+- **The outputs part inside NGX at the third evaluation.** After 1 and 2 frames the two RR outputs are equal (max difference 3e-4). After 3 frames, with inputs equal but for that one pixel, 80,000 output pixels differ by more than 1e-3. The 308 that differ by more than 0.1 all sit on the light's edge (rows 103-132).
+- **The NGX app id is not it.** On D3D12, NGX maps our project id to CMS id 876232c. On Vulkan its mapping file fails to parse ("Member file in JSON file is not array") and it falls back to e658702. Starting NGX with the same explicit app id on both changed neither image.
+- **The input layout is not it.** NVIDIA's guide ("Resource States") wants the inputs in a read state, which D3D12 does with NON_PIXEL_SHADER_RESOURCE. Vulkan passed them in GENERAL. Moving them to SHADER_READ_ONLY_OPTIMAL gives bit-identical images. It is kept anyway, since it is the documented contract. NGX runs its Vulkan kernels as binaries ("texmode_raw" in its log) that the validation layer can't see into, which is why the layer never flagged the old layout.
+- **It shows only at scale 0.5.** RR still, last frame, RMSE x1000 / without the light rim:
+
+  | scale | D3D12 | Vulkan |
+  |---|---|---|
+  | 1 (DLAA) | 3.95 / 2.95 | 3.98 / 2.96 |
+  | 0.667 | 4.46 / 2.10 | 4.44 / 2.10 |
+  | 0.5, frames 159 / 160 / 161 | 3.36 / 3.44 / 3.51 | 3.67 / 3.79 / 3.90 |
+
+  The orbit at scale 0.5 is equal (4.91 on both).
+
+The tools, D3D12 and Vulkan, before and after. "Before" is this branch's exe with the NGX inputs kept in GENERAL as on `main`. `main`'s own exe can't start D3D12 on this machine (see below).
+
+| `upscale_quality.py` still (RMSE / no rim / blurred / sharpness) | D3D12 | Vulkan before | Vulkan after |
+|---|---|---|---|
+| DLSS SR | 6.29 / 4.06 / 3.09 / 0.81 | 6.22 / 3.97 / 3.06 / 0.81 | 6.22 / 3.97 / 3.06 / 0.81 |
+| XeSS | 11.19 / 5.05 / 4.82 / 0.82 | 11.18 / 5.06 / 4.82 / 0.82 | 11.18 / 5.06 / 4.82 / 0.82 |
+| DLSS RR | 3.44 / 2.16 / 1.73 / 0.83 | 3.79 / 2.18 / 1.91 / 0.83 | 3.79 / 2.18 / 1.91 / 0.83 |
+| DLSS RR orbit | 4.91 / 2.83 / 2.35 / 0.84 | 4.91 / 2.84 / 2.34 / 0.84 | 4.91 / 2.84 / 2.34 / 0.84 |
+
+Every other row is as in the 2026-11-17 table on both renderers. The one exception is FSR's orbit on D3D12, 9.44 / 4.53 / 4.88 against 9.22 / 4.52 / 4.78.
+
+| `rr_stability.py` | D3D12 | Vulkan before | Vulkan after |
+|---|---|---|---|
+| edge temporal std | 0.00695 | 0.00700 | 0.00700 |
+| mean frame difference | 0.000156 | 0.000158 | 0.000158 |
+| result | PASS | PASS | PASS |
+
+Also from this work:
+- **The runtime DLLs went to the wrong folder.** Since `~/.cargo/config.toml` sets `build.build-dir`, `OUT_DIR` sits under `D:\cargo-build`, and build.rs copied every runtime (Agility SDK, DLSS, XeSS, FSR, OIDN, ffmpeg) there instead of beside the exe. The symptom: D3D12 stopped with "No D3D12 adapter with DXR tier 1.1" or "The D3D12 SDK version configuration of the host exe is invalid". `profile_dir` now puts them in `<target-dir>/<profile>`. Because `target` and `target/validation` (verify.ps1) share one build dir, build.rs also reruns when `CARGO_TARGET_DIR` changes. Switching between the two therefore rebuilds the crate.
+- **The unit tests failed for the same reason.** Test binaries are not copied out of the build dir. Run from `D:\cargo-build\…\deps`, `dirs::mode` saw no `target` folder and took them for an installed copy, so 10 tests looked for scenes in `%APPDATA%` and failed. Under `cfg(test)` the mode is now always Development; the app's own detection is unchanged.
+- **`CAUSTICA_NGX_LOG=1`** turns on NGX's own verbose log on stderr, in both bridges. It shows the snippet versions, app id, preset and creation parameters, and is the quickest way to re-check this after a driver or DLSS update.
+- **No validation layer.** `vendor/vulkan-sdk` is gone from the main checkout, while the HKLM entry still points at it. `--vulkan --debug` runs (verify, `rr_stability.py`) therefore went without the layer and printed "validation layer not installed". `tools/setup.ps1 -VulkanLayer` restores it.
+
 
 ## First comparison table (2026-11-17)
 
