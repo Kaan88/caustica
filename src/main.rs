@@ -1264,6 +1264,16 @@ impl App {
         if again || self.focus_seen.is_some() {
             window.request_redraw();
         }
+        // Links open through platform::open_url: egui-winit would start the browser inside the
+        // app's job (platform::contain_children), and closing the app would close the browser.
+        #[cfg(windows)]
+        output.platform_output.commands.retain(|c| match c {
+            egui::OutputCommand::OpenUrl(open) => {
+                platform::open_url(&open.url);
+                false
+            }
+            _ => true,
+        });
         self.input
             .as_mut()
             .unwrap()
@@ -2866,13 +2876,13 @@ impl ApplicationHandler for App {
             // The same cleanup as closing the window (stats, a running export), then the child.
             self.shut_down(event_loop);
             let started = std::env::current_exe().and_then(|exe| {
-                std::process::Command::new(exe)
-                    .args(
+                platform::spawn_detached(
+                    std::process::Command::new(exe).args(
                         std::env::args_os()
                             .skip(1)
                             .filter(|a| a != "--vulkan" && a != "--d3d12"),
-                    )
-                    .spawn()
+                    ),
+                )
             });
             if let Err(e) = started {
                 eprintln!("Restart: {e}");
@@ -3648,6 +3658,8 @@ pub fn startup(phase: &str) {
 }
 fn main() {
     std::sync::LazyLock::force(&START);
+    // Before anything starts a process (NGX's updater above all): they all end with the app.
+    platform::contain_children();
     if let Err(e) = run() {
         eprintln!("{e:#}");
         std::process::exit(1);

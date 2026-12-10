@@ -432,7 +432,8 @@ impl Updater {
             Target::Page(why) => bail!("{why}"),
         };
         command.env(UPDATED_FROM, crate::VERSION);
-        command.spawn().context(match self.target {
+        // Outside the app's job: it outlives the app, which closes right after.
+        crate::platform::spawn_detached(&mut command).context(match self.target {
             Target::AppImage(_) => {
                 "The update is installed, but it couldn't start: start it by hand"
             }

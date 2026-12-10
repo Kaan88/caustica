@@ -2495,7 +2495,7 @@ pub fn show_in_folder(file: &std::path::Path) {
         } else {
             c.arg(format!("/select,{text}"));
         }
-        let _ = c.spawn();
+        let _ = crate::platform::spawn_detached(&mut c);
     }
     // xdg-open can't select a file: it shows the folder.
     #[cfg(not(windows))]

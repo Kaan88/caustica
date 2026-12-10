@@ -30,7 +30,102 @@ pub fn open_url(url: &str) {
     };
     #[cfg(not(windows))]
     let mut command = Command::new("xdg-open");
-    let _ = command.arg(url).spawn();
+    // A browser it starts must outlive the app.
+    let _ = spawn_detached(command.arg(url));
+}
+
+/// The job [`contain_children`] put this process in (a raw `HANDLE`), or 0.
+#[cfg(windows)]
+static JOB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Windows: puts this process in a job object that the kernel closes when the process exits,
+/// however it exits, and that kills every process still in it then. Each DLSS init makes the
+/// driver's NGX code start `nvngx_update.exe` children of this process (a queued OTA check, one
+/// at a time, about a second each); without the job a run of short headless renders left them
+/// queued by the thousand. Children that must outlive the app go through [`spawn_detached`].
+/// A failure (an outer job that forbids nesting) is logged and the app runs as before.
+pub fn contain_children() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectExtendedLimitInformation, SetInformationJobObject,
+        };
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        // Not inheritable: only this process holds the handle, so the job closes with it.
+        let job = match CreateJobObjectW(None, windows::core::PCWSTR::null()) {
+            Ok(job) => job,
+            Err(e) => {
+                eprintln!("Job object: {e}");
+                return;
+            }
+        };
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+        let result = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const std::ffi::c_void,
+            size_of_val(&info) as u32,
+        )
+        .and_then(|()| AssignProcessToJobObject(job, GetCurrentProcess()));
+        match result {
+            Ok(()) => JOB.store(job.0 as usize, std::sync::atomic::Ordering::Relaxed),
+            Err(e) => {
+                eprintln!("Job object (child processes won't end with the app): {e}");
+                let _ = CloseHandle(job);
+            }
+        }
+    }
+}
+
+/// Starts a process that must outlive the app (a browser, Explorer, the installer, the app
+/// restarting itself): outside the job of [`contain_children`]. It replaces `cmd`'s creation
+/// flags. When an outer job forbids breaking away, the job stops killing its processes at exit
+/// and the process starts inside it.
+pub fn spawn_detached(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let job = JOB.load(std::sync::atomic::Ordering::Relaxed);
+        if job != 0 {
+            const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+            match cmd.creation_flags(CREATE_BREAKAWAY_FROM_JOB).spawn() {
+                Err(e) if e.raw_os_error() == Some(5) => {
+                    // ERROR_ACCESS_DENIED: a job above ours lacks JOB_OBJECT_LIMIT_BREAKAWAY_OK.
+                    disarm(job);
+                    cmd.creation_flags(0);
+                }
+                r => return r,
+            }
+        }
+    }
+    cmd.spawn()
+}
+
+/// Lets the processes in the job outlive the app after all.
+#[cfg(windows)]
+fn disarm(job: usize) {
+    use windows::Win32::System::JobObjects::{
+        JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+    let job = windows::Win32::Foundation::HANDLE(job as *mut std::ffi::c_void);
+    if let Err(e) = unsafe {
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const std::ffi::c_void,
+            size_of_val(&info) as u32,
+        )
+    } {
+        eprintln!("Job object: {e}");
+    }
 }
 
 /// Lowers the calling thread's priority, for long CPU work behind a window.
@@ -136,4 +231,63 @@ fn local_x_server() -> bool {
     !number.is_empty()
         && number.bytes().all(|b| b.is_ascii_digit())
         && std::os::unix::net::UnixStream::connect(format!("/tmp/.X11-unix/X{number}")).is_ok()
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::{
+        IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject,
+    };
+
+    fn in_job(child: &std::process::Child, job: HANDLE) -> bool {
+        let mut result = windows::core::BOOL(0);
+        let process = HANDLE(child.as_raw_handle());
+        unsafe { IsProcessInJob(process, Some(job), &mut result) }.unwrap();
+        result.as_bool()
+    }
+
+    /// A plain child is in the app's job; a detached one breaks away, unless an outer job
+    /// forbids that, when the job must no longer kill at exit.
+    #[test]
+    fn job_contains_children_but_not_detached_ones() {
+        contain_children();
+        let job = JOB.load(std::sync::atomic::Ordering::Relaxed);
+        if job == 0 {
+            eprintln!("Not in a job of our own (an outer job forbids it): nothing to test");
+            return;
+        }
+        let job = HANDLE(job as *mut std::ffi::c_void);
+        let ping = || {
+            let mut c = Command::new("ping");
+            c.args(["-n", "3", "127.0.0.1"])
+                .stdout(std::process::Stdio::null());
+            c
+        };
+        let mut plain = no_window(&mut ping()).spawn().unwrap();
+        let mut detached = spawn_detached(&mut ping()).unwrap();
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        unsafe {
+            QueryInformationJobObject(
+                Some(job),
+                JobObjectExtendedLimitInformation,
+                &mut info as *mut _ as *mut std::ffi::c_void,
+                size_of_val(&info) as u32,
+                None,
+            )
+        }
+        .unwrap();
+        let armed = info.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            == JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let (plain_in, detached_in) = (in_job(&plain, job), in_job(&detached, job));
+        for c in [&mut plain, &mut detached] {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        assert!(plain_in);
+        assert_eq!(detached_in, !armed);
+    }
 }
