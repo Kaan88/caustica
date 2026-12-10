@@ -104,6 +104,43 @@ Also from this work:
 - **`CAUSTICA_NGX_LOG=1`** (any value but empty or `0`) turns on NGX's own verbose log on stderr, in both bridges. It shows the snippet versions, app id, preset and creation parameters, and is the quickest way to re-check this after a driver or DLSS update. At that level NGX also writes its own `nvngx*.log` files into the exe's folder.
 - **No validation layer.** `vendor/vulkan-sdk` is gone from the main checkout, while the HKLM entry still points at it. `--vulkan --debug` runs (verify, `rr_stability.py`) therefore went without the layer and printed "validation layer not installed". `tools/setup.ps1 -VulkanLayer` restores it.
 
+## Phase 1, HDR on Windows: not a driver limit (2026-12-10)
+
+The surface offers both HDR formats, and Vulkan's HDR output passes the same checks as D3D12's. RTX 4070 Ti SUPER, driver 621.14 (package installed 2026-11-05), Vulkan loader 1.4.357. Windows HDR is on, and the window is on the one monitor, a Dell S3422DWG (530 nits peak, SDR white 240 nits).
+
+- **What the driver reports.** `vulkaninfo`, and a ctypes probe making its own Win32 surface, both get this list for the RTX:
+  - B8G8R8A8_UNORM, B8G8R8A8_SRGB, R8G8B8A8_UNORM and R8G8B8A8_SRGB, all with SRGB_NONLINEAR;
+  - R16G16B16A16_SFLOAT with EXTENDED_SRGB_LINEAR (scRGB);
+  - A2B10G10R10_UNORM_PACK32 with HDR10_ST2084;
+  - A2B10G10R10_UNORM_PACK32 with SRGB_NONLINEAR.
+
+  The list stays the same in every case tried: with `VK_EXT_swapchain_colorspace` enabled or not, with the window hidden or shown, inside the desktop or at (-5000, -5000), and with or without the validation layer. The extension is still needed to use those colour spaces, and `Device::new` enables it whenever the loader offers it, as it has since port phase 4. The device also offers `VK_EXT_hdr_metadata` and `VK_EXT_full_screen_exclusive`. The instance offers `VK_KHR_get_surface_capabilities2`. Neither is needed for this list.
+- **Why the 2026-11-05 run saw only SRGB_NONLINEAR could not be found.** The swap chain code that picks formats has not changed since then, and no log from that run survives. Two things fit, and neither was tested: Windows HDR off at the time, or the window on one of the machine's virtual displays (SudoMaker / Apollo, Virtual Desktop) rather than the Dell. Testing either means changing the owner's display setup. In case it happens again, `Swapchain::recreate` now prints the surface's whole list when the wanted HDR pair is missing ("vulkan: the surface offers no … only …").
+- **No code change in the HDR path.** It already matched D3D12, and it shares D3D12's code wherever it can:
+  - choosing the output, the levels and the fallback: `App::redraw` sets `hdr_levels`, paper white and peak, from the monitor, the same for both renderers;
+  - the encode: the same `post.hlsl` `hdr_map`, scRGB linear or PQ into texture 26, from the constants `render.rs` builds;
+  - the UI: the same `gui.hlsl` over the swap chain, where the sign of `eye.w` picks scRGB or PQ;
+  - turning HDR on and off at runtime: `set_hdr` recreates the swap chain and falls back from HDR10 to scRGB to SDR, as D3D12's does.
+
+  `VK_EXT_hdr_metadata` was already sent for Wayland and is left as it was. Nothing new was added there, since D3D12 sends no `SetHDRMetaData`.
+- **Self-test, release exe, `--vulkan --self-test` with the layer on:** 478 frames, exit 0, no skip note. Frame 187 compares scRGB pixel by pixel with `display::hdr_map` at a tolerance of 2e-3. Frame 226 checks HDR10, which was not refused, at 2e-2. The HDR PNG and JPEG XR saves at frames 187 and 227-228 run as well. The D3D12 self-test passes as before. Both renderers check headless, into an image of the swap chain's format, and present nothing. Along the way the swap chain switches at runtime from scRGB to SDR (frame 188), back to scRGB (189, Auto), to HDR10 (226) and back to scRGB (229).
+- **`verify.ps1 -Release -Backend vulkan`** passes. Every `--vulkan --debug` run printed "validation layer on (1.4.363)" and there were no validation messages. 415 unit tests pass, and the oracle gives 0.9996 / 1.0061 / 0.9861. **`verify.ps1 -Release`** (D3D12) passes too, with the oracle at 0.9993 / 1.0027 / 0.9816.
+- **Presented output, windowed:** Classic Cornell box, 640 x 400, 64 frames, raw, exposure fixed at 1, forced HDR at 1000 / 200 nits, run with the layer on. Vulkan logged "swap chain R16G16B16A16_SFLOAT / EXTENDED_SRGB_LINEAR_EXT" for scRGB and "A2B10G10R10_UNORM_PACK32 / HDR10_ST2084_EXT" for HDR10. Frames were paced at the monitor's 6.9 ms, and the layer printed no messages. Against D3D12 with the same settings:
+
+  | | scRGB | HDR10 |
+  |---|---|---|
+  | HDR PNG mean, D3D12 / Vulkan (nits) | 29.19 / 29.20 | 29.18 / 29.19 |
+  | HDR PNG peak, D3D12 / Vulkan (nits) | 1000.0 / 1000.0 | 998.9 / 998.9 |
+  | HDR PNG median relative difference per pixel | 0 | 0 |
+  | presented back buffer (`--capture-ui`), mean absolute difference (8-bit) | 0.034 | 0.044 |
+  | back-buffer pixels more than 8 apart | 0.15 % | 0.17 % |
+
+  The pixels that differ by more than 8 are all on the red wall's edge (x 143-155), which is sampling noise. The panels and text match.
+- **Diagnostics added:**
+  - `--vulkan --debug` prints "vulkan: validation layer on (1.4.363)" when the layer loads, so a clean run under the layer can be told from one without it;
+  - every change of the swap chain's colour space prints "vulkan: swap chain <format> / <colour space>" (SDR at startup prints nothing);
+  - the full list above when the wanted HDR pair is missing.
+
 
 ## First comparison table (2026-11-17)
 

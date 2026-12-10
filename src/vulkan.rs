@@ -124,9 +124,17 @@ impl Device {
             if debug {
                 let have = entry
                     .enumerate_instance_layer_properties()?
-                    .iter()
-                    .any(|l| l.layer_name_as_c_str() == Ok(validation));
-                if have {
+                    .into_iter()
+                    .find(|l| l.layer_name_as_c_str() == Ok(validation));
+                if let Some(layer) = have {
+                    let v = layer.spec_version;
+                    // Says the layer is on, so a clean run can't be one that ran without it.
+                    eprintln!(
+                        "vulkan: validation layer on ({}.{}.{})",
+                        vk::api_version_major(v),
+                        vk::api_version_minor(v),
+                        vk::api_version_patch(v)
+                    );
                     layers.push(validation.as_ptr());
                 } else {
                     eprintln!("vulkan: validation layer not installed, running without it");
@@ -513,6 +521,7 @@ pub struct Swapchain {
     pub views: Vec<vk::ImageView>,
     pub extent: vk::Extent2D,
     pub format: vk::Format,
+    pub color_space: vk::ColorSpaceKHR,
     /// One per image: signalled by the submit that renders it, waited on by its present.
     release: Vec<vk::Semaphore>,
     vsync: bool,
@@ -539,6 +548,7 @@ impl Swapchain {
             views: Vec::new(),
             extent: vk::Extent2D::default(),
             format: vk::Format::UNDEFINED,
+            color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
             release: Vec::new(),
             vsync,
             hdr: 0,
@@ -600,6 +610,17 @@ impl Swapchain {
             let hdr = wanted
                 .and_then(|(f, c)| formats.iter().find(|s| s.format == f && s.color_space == c));
             self.hdr_ok = self.hdr == 0 || hdr.is_some();
+            // Names what the surface offers instead: the evidence when HDR falls back.
+            if let (Some((f, c)), None) = (wanted, hdr) {
+                let offered: Vec<_> = formats
+                    .iter()
+                    .map(|s| format!("{:?} / {:?}", s.format, s.color_space))
+                    .collect();
+                eprintln!(
+                    "vulkan: the surface offers no {f:?} / {c:?}, only {}",
+                    offered.join(", ")
+                );
+            }
             let format = hdr
                 .or_else(|| {
                     [vk::Format::B8G8R8A8_UNORM, vk::Format::R8G8B8A8_UNORM]
@@ -677,8 +698,16 @@ impl Swapchain {
                     )?,
                 );
             }
+            // HDR on, off or switched: names what the surface took (SDR at startup stays quiet).
+            if format.color_space != self.color_space {
+                eprintln!(
+                    "vulkan: swap chain {:?} / {:?}",
+                    format.format, format.color_space
+                );
+            }
             self.extent = extent;
             self.format = format.format;
+            self.color_space = format.color_space;
             self.metadata_peak = 0.;
             for s in self.release.drain(..) {
                 d.device.destroy_semaphore(s, None);
