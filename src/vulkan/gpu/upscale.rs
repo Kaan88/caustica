@@ -13,8 +13,8 @@ use ash::vk;
 use std::ffi::c_void;
 use std::ptr::null_mut;
 
-/// An image as the bridge takes it (`VkImageRef`); GENERAL layout (XeSS's inputs are moved to
-/// SHADER_READ_ONLY_OPTIMAL around its execute, see `relayout`).
+/// An image as the bridge takes it (`VkImageRef`); GENERAL layout (every upscaler's inputs are
+/// moved to SHADER_READ_ONLY_OPTIMAL around its evaluate, see `relayout`).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct ImageRef {
@@ -26,9 +26,11 @@ pub(super) struct ImageRef {
 }
 
 /// Moves the images between two layouts, every earlier command before every later one. XeSS
-/// takes its inputs in SHADER_READ_ONLY_OPTIMAL (xess_vk.h; only its output in GENERAL), while
-/// everything else here keeps GENERAL: the validation layer flagged it on self-test frame 174
-/// (2026-11-17).
+/// takes its inputs in SHADER_READ_ONLY_OPTIMAL (xess_vk.h; only its output in GENERAL; the
+/// validation layer flagged it on self-test frame 174, 2026-11-17), and NGX in a read state (the
+/// DLSS guide's "Resource States", D3D12's NON_PIXEL_SHADER_RESOURCE). NGX runs its kernels as
+/// binaries the layer can't see into, so nothing flagged NGX's; moving them measured no change
+/// (2026-12-10). Everything else here keeps GENERAL.
 #[cfg(upscalers)]
 unsafe fn relayout(
     d: &ash::Device,
@@ -575,6 +577,15 @@ impl Gpu {
                 .map(|i| self.image_ref(i))
                 .collect();
             self.pre_expose(c, 0, false);
+            // The inputs in a read state, as D3D12's NON_PIXEL_SHADER_RESOURCE (the DLSS guide's
+            // "Resource States"); the output stays GENERAL.
+            let (d, cmd) = (&self.device.device, self.frame.cmd);
+            let inputs = [0, 2, 3, 4, 5, 6, 7].map(|i| images[i].image);
+            let (general, read) = (
+                vk::ImageLayout::GENERAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            );
+            relayout(d, cmd, &inputs, general, read);
             let code = ffi::caustica_ngxvk_eval(
                 self.up.ngx,
                 self.frame.cmd,
@@ -589,7 +600,8 @@ impl Gpu {
                 proj.to_cols_array().as_ptr(),
                 self.st.pre_exposure.max(f32::MIN_POSITIVE),
             );
-            full_barrier(&self.device.device, self.frame.cmd);
+            relayout(d, cmd, &inputs, read, general);
+            full_barrier(d, cmd);
             self.pre_expose(c, 0, true);
             if !ngx_ok(code) {
                 self.st.rr_active = false;
@@ -620,6 +632,15 @@ impl Gpu {
             let color = self.image_ref(input as usize);
             let (depth, motion, out) = (self.image_ref(25), self.image_ref(6), self.image_ref(14));
             let (cmd, w, h) = (self.frame.cmd, self.st.rw, self.st.rh);
+            // Both libraries read their inputs in a read state (the DLSS guide's "Resource
+            // States", xess_vk.h); the output stays GENERAL.
+            let d = &self.device.device;
+            let inputs = [color.image, depth.image, motion.image];
+            let (general, read) = (
+                vk::ImageLayout::GENERAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            );
+            relayout(d, cmd, &inputs, general, read);
             let code = match kind {
                 Upscaler::Dlss => {
                     let code = ffi::caustica_ngxvk_eval_sr(
@@ -639,32 +660,22 @@ impl Gpu {
                     );
                     if ngx_ok(code) { 0 } else { code }
                 }
-                _ => {
-                    let d = &self.device.device;
-                    let inputs = [color.image, depth.image, motion.image];
-                    let (general, read) = (
-                        vk::ImageLayout::GENERAL,
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                    );
-                    relayout(d, cmd, &inputs, general, read);
-                    let code = ffi::caustica_xessvk_eval(
-                        self.up.xess,
-                        cmd,
-                        &color,
-                        &depth,
-                        &motion,
-                        &out,
-                        w,
-                        h,
-                        jitter[0],
-                        jitter[1],
-                        history_reset,
-                    );
-                    relayout(d, cmd, &inputs, read, general);
-                    code
-                }
+                _ => ffi::caustica_xessvk_eval(
+                    self.up.xess,
+                    cmd,
+                    &color,
+                    &depth,
+                    &motion,
+                    &out,
+                    w,
+                    h,
+                    jitter[0],
+                    jitter[1],
+                    history_reset,
+                ),
             };
-            full_barrier(&self.device.device, cmd);
+            relayout(d, cmd, &inputs, read, general);
+            full_barrier(d, cmd);
             self.pre_expose(c, input, true);
             code
         };

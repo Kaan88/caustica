@@ -5,6 +5,12 @@
 #include "nvsdk_ngx.h"
 #include "nvsdk_ngx_helpers_d3d.h"
 #include "nvsdk_ngx_helpers_dlssd_d3d.h"
+#include <stdio.h>
+#include <stdlib.h>
+
+// CAUSTICA_NGX_LOG=1: NGX's own verbose log on stderr (snippet versions, app id, preset, creation
+// parameters), for comparing the two renderers (engine-notes "D3D12 phase-out").
+static void NVSDK_CONV ngx_log(const char* m,NVSDK_NGX_Logging_Level,NVSDK_NGX_Feature f){fprintf(stderr,"NGX[%d] %s",(int)f,m);fflush(stderr);}
 
 // handle = Ray Reconstruction (DLSSD); sr = Super Resolution (DLSS), with its own parameter block.
 struct Ngx { NVSDK_NGX_Parameter* params=nullptr; NVSDK_NGX_Parameter* sr_params=nullptr; NVSDK_NGX_Handle* handle=nullptr; NVSDK_NGX_Handle* sr=nullptr; ID3D12Device* device=nullptr; bool initialized=false; unsigned caps=0; };
@@ -33,6 +39,7 @@ unsigned caustica_ngx_init(ID3D12Device* device, Ngx** result) {
     wchar_t path[MAX_PATH]; GetModuleFileNameW(nullptr,path,MAX_PATH);
     wchar_t* end=wcsrchr(path,L'\\'); if(end)*end=0;
     const wchar_t* paths[]={path}; NVSDK_NGX_FeatureCommonInfo info={};info.PathListInfo.Path=paths;info.PathListInfo.Length=1;
+    if(getenv("CAUSTICA_NGX_LOG")){info.LoggingInfo.LoggingCallback=ngx_log;info.LoggingInfo.MinimumLoggingLevel=NVSDK_NGX_LOGGING_LEVEL_VERBOSE;}
     // The app's own identifier: without an application ID from NVIDIA, the DLSS guide (5.2.1) has
     // the app supply one here, GUID-like, for the custom engine type.
     auto r=NVSDK_NGX_D3D12_Init_with_ProjectID("e9641daa-48c9-4e65-a593-c3a11259bb40",NVSDK_NGX_ENGINE_TYPE_CUSTOM,"0.1.0",path,device,&info);

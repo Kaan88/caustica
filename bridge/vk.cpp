@@ -1,7 +1,8 @@
 // The upscalers on Vulkan: NVIDIA NGX (Ray Reconstruction, DLSS Super Resolution) and Intel XeSS
 // behind a small C ABI, as ngx.cpp and xess.cpp do for D3D12. Rendering stays in Rust/HLSL;
-// images are passed as (image, view, format, width, height) in GENERAL layout, except XeSS's
-// three inputs, which the Rust side moves to SHADER_READ_ONLY_OPTIMAL around xessVKExecute.
+// images are passed as (image, view, format, width, height). The Rust side moves every input to
+// SHADER_READ_ONLY_OPTIMAL around the evaluate calls (the DLSS guide's "Resource States" for NGX,
+// xess_vk.h for XeSS); the outputs stay GENERAL.
 #include <initializer_list>
 #ifdef _WIN32
 #include <windows.h>
@@ -27,6 +28,11 @@ static void exe_dir_utf8(char* path) {
 #include "nvsdk_ngx_helpers_vk.h"
 #include "nvsdk_ngx_helpers_dlssd_vk.h"
 #include "xess/xess_vk.h"
+#include <stdio.h>
+#include <stdlib.h>
+
+// CAUSTICA_NGX_LOG=1: NGX's own verbose log on stderr, as ngx.cpp.
+static void NVSDK_CONV ngx_log(const char* m, NVSDK_NGX_Logging_Level, NVSDK_NGX_Feature f) { fprintf(stderr, "NGX[%d] %s", (int)f, m); fflush(stderr); }
 
 struct VkImageRef { VkImage image; VkImageView view; VkFormat format; unsigned width, height; };
 
@@ -127,6 +133,7 @@ unsigned caustica_ngxvk_init(VkInstance instance, VkPhysicalDevice phys, VkDevic
     NgxVk* n = new NgxVk; n->device = device;
     wchar_t path[MAX_PATH]; exe_dir(path);
     const wchar_t* paths[] = {path}; NVSDK_NGX_FeatureCommonInfo info = {}; info.PathListInfo.Path = paths; info.PathListInfo.Length = 1;
+    if (getenv("CAUSTICA_NGX_LOG")) { info.LoggingInfo.LoggingCallback = ngx_log; info.LoggingInfo.MinimumLoggingLevel = NVSDK_NGX_LOGGING_LEVEL_VERBOSE; }
     // The app's own identifier, the same as the D3D12 bridge's.
     auto r = NVSDK_NGX_VULKAN_Init_with_ProjectID("e9641daa-48c9-4e65-a593-c3a11259bb40", NVSDK_NGX_ENGINE_TYPE_CUSTOM, "0.1.0", path, instance, phys, device, gipa, gdpa, &info, NVSDK_NGX_Version_API);
     if (NVSDK_NGX_FAILED(r)) { delete n; return r; } n->initialized = true;
