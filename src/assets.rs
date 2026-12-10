@@ -474,25 +474,41 @@ fn wanted_from_zip(name: &str) -> bool {
             .iter()
             .any(|m| lower.contains(m))
 }
+/// Cap on the bytes written for one zip (each entry is also capped at 1 GiB).
+const MAX_EXTRACTED: u64 = 4 << 30;
+
 /// Extracts the wanted maps of a zip into `dir`, by file name only.
 pub fn extract_maps(zip_path: &Path, dir: &Path) -> Result<usize> {
     let mut archive = zip::ZipArchive::new(std::fs::File::open(zip_path)?)?;
+    // Rejects overlapping entries, duplicate names and local/central header mismatches.
+    archive.validate_header_consistency()?;
     let mut count = 0;
+    let mut total = 0u64;
+    let mut seen = std::collections::HashSet::new();
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
-        // Entries with `..`, absolute or otherwise unsafe paths yield None and are skipped.
+        // `enclosed_name` is None for `..` escapes (and invalid Windows components); a leading
+        // root or drive is stripped. Only the file name is used, so nothing leaves `dir`.
         let Some(name) = entry
             .enclosed_name()
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
         else {
             continue;
         };
-        // Never write symlinks; only the file name is used, so paths can't escape `dir`.
-        if !entry.is_file() || entry.is_symlink() || !wanted_from_zip(&name) {
+        // `is_file()` excludes symlinks, so none is ever written.
+        if !entry.is_file() || !wanted_from_zip(&name) {
+            continue;
+        }
+        // Flattening can map two entries to one name: keep the first.
+        if !seen.insert(name.clone()) {
             continue;
         }
         let mut out = std::fs::File::create(dir.join(safe_relative(&name)?))?;
-        std::io::copy(&mut (&mut entry).take(1 << 30), &mut out)?;
+        total += std::io::copy(&mut (&mut entry).take(1 << 30), &mut out)?;
+        ensure!(
+            total <= MAX_EXTRACTED,
+            "The zip extracts to more than 4 GiB"
+        );
         count += 1;
     }
     ensure!(count > 0, "The zip has no colour, normal or roughness maps");
@@ -771,5 +787,33 @@ mod tests {
             "folders are flattened"
         );
         assert!(!out.join("Set_2K-JPG.blend").exists());
+    }
+    #[test]
+    fn zips_confine_and_dedupe_entries() {
+        let dir = std::env::temp_dir().join("caustica-test-zip-paths");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("out")).unwrap();
+        let zip_path = dir.join("set.zip");
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, body) in [
+            ("../Esc_Color.jpg", "esc"),
+            ("/abs/Y_Color.jpg", "abs"),
+            ("a/X_Color.jpg", "first"),
+            ("b/X_Color.jpg", "second"),
+        ] {
+            z.start_file(name, options).unwrap();
+            z.write_all(body.as_bytes()).unwrap();
+        }
+        z.add_symlink("Link_Color.jpg", "/etc/passwd", options)
+            .unwrap();
+        z.finish().unwrap();
+        let out = dir.join("out");
+        assert_eq!(extract_maps(&zip_path, &out).unwrap(), 2);
+        assert!(!out.join("Esc_Color.jpg").exists());
+        assert!(!dir.join("Esc_Color.jpg").exists());
+        assert!(!out.join("Link_Color.jpg").exists());
+        assert_eq!(std::fs::read(out.join("Y_Color.jpg")).unwrap(), b"abs");
+        assert_eq!(std::fs::read(out.join("X_Color.jpg")).unwrap(), b"first");
     }
 }
