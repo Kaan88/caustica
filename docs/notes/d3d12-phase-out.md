@@ -141,6 +141,41 @@ The surface offers both HDR formats, and Vulkan's HDR output passes the same che
   - every change of the swap chain's colour space prints "vulkan: swap chain <format> / <colour space>" (SDR at startup prints nothing);
   - the full list above when the wanted HDR pair is missing, once per missing pair rather than on every resize.
 
+## Phase 1, the opacity micromap row: ported, and not the Sponza gap (2026-12-10)
+
+`VK_EXT_opacity_micromap` is ported and works on the RTX. It gives Vulkan the same gain it gives D3D12, about 5-8 %. The Sponza gap is something else: Vulkan stays about 47 % slower with micromaps on both sides. Driver 621.14 offers `VK_EXT_opacity_micromap` (revision 2, `micromap` feature on) and `VK_KHR_opacity_micromap`. Only Sponza and sponza-cloth have alpha-tested (glTF MASK) materials among the scenes.
+
+What was built, as D3D12's micromaps (GPU efficiency 20a):
+- **Device** (`vulkan.rs`): the EXT and its `micromap` feature are enabled when the device offers both, unless `CAUSTICA_NO_OMM=1`; `Device::micromap` holds its functions. Without it, nothing changes: no micromaps and the shaders are unpatched (Linux on lavapipe, other GPUs).
+- **Builds** (`vulkan/res.rs` `build_micromap`, `vulkan/gpu.rs` `omm_blas`): the same `omm::build` output as D3D12, so the same 4-state format, subdivision up to level 7 at about 16 texels per micro-triangle, the same special indices, the same one unused level-1 micromap when every triangle has a special index, and the same choice of meshes (`plan::visible_meshes` with micromaps on, BLAS keyed by mesh, map and cutoff, no FORCE flag on those instances). The triangles link through `VkAccelerationStructureTrianglesOpacityMicromapEXT` in the geometry's `pNext`, with per-level usage counts. The BLAS is built for compaction and compacted with the others. The compacted copy keeps the link, and the micromap lives beside the BLAS in `MeshBlas` until the BLAS goes. No refit: mesh BLASes are never refit, only the TLAS.
+- **SPIR-V** (`vulkan/layout.rs` `declare_micromaps`): with micromaps on, every ray-query module gets `OpCapability RayTracingOpacityMicromapEXT` and `OpExtension "SPV_EXT_opacity_micromap"`, patched in at pipeline creation, and the pipeline cache key changes with it. No force-2-state flag anywhere, as on D3D12, so unknown micro-triangles still run the alpha test.
+
+**Why the patch.** The spec says ray queries read micromaps whenever the EXT is enabled. The NVIDIA driver doesn't: without the capability, it ignored them. Forcing every micromap state to opaque, or every triangle to fully transparent, changed no pixel. Compaction was ruled out by the same test. With the capability declared, both forced builds change the image. DXC emits the capability only for SM 6.9's `RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS`, which the Vulkan tracers can't use. The capability is valid only with the extension enabled, so it can't be compiled into the shared SPIR-V. This is the counterpart of D3D12's pipeline flag for its pre-6.9 tracers.
+
+**Proof that it works:** the BVH cost view (`view=9`, Proceed calls per pixel, blue mean of the heat PNG, Sponza at 960 x 600):
+
+| | micromaps on | off |
+|---|---|---|
+| D3D12 (SER tracers, as shipped) | 49.12 | 60.56 |
+| D3D12, `CAUSTICA_NO_SER=1` (compute tracers) | 49.18 | 60.59 |
+| Vulkan, extension only | 59.73 | 60.37 |
+| Vulkan, with the capability | 48.91 | 60.37 |
+
+On and off differ in about 90,500 pixels on all three working rows.
+
+**Timings.** Release exe, RTX 4070 Ti SUPER, 960 x 600, 256 frames x 4 spp, raw accumulation, `--no-vsync`, the switches of `backend_compare.py`. Values are medians of `gpu_ms_mean` / `trace_ms_mean`. "Before" is 3 runs of `main`'s code. "After" is 7 runs, interleaved on/off pairs. Other builds and GPU work were running on the machine, so single Vulkan runs swing by about ±10 %, and the paired ratio is the steadier number.
+
+| scene | D3D12 before | Vulkan before | D3D12 after, OMM on / off | Vulkan after, OMM on / off | paired on/off D3D12, Vulkan |
+|---|---|---|---|---|---|
+| sponza | 7.12 / 7.05 | 10.58 / 10.51 | 7.10 / 7.02, 7.44 / 7.37 | 10.43 / 10.36, 11.31 / 11.24 | 0.92, 0.93 (7 of 7 faster) |
+| sponza-cloth | 11.39 / 11.32 | 18.09 / 18.02 | 11.80 / 11.73, 12.15 / 12.08 | 16.94 / 16.88, 18.19 / 18.12 | 0.98, 0.95 (6 of 7 faster, 1 tie) |
+
+D3D12 on compute tracers (`CAUSTICA_NO_SER=1`, 3 runs, OMM on / off): sponza 7.82 / 8.18, sponza-cloth 13.64 / 14.42. So of Sponza's gap (Vulkan 10.43 against D3D12 7.10), the SER tracers explain about 10 % (7.82 against 7.10). The rest, Vulkan's compute tracer about 33 % slower than D3D12's with micromaps on both, is not alpha and remains open for phase 2.
+
+**Images.** Vulkan OMM on and off: max absolute difference 6.6e-7 on Sponza (RMSE 0, the oracle test passes with ratio 1.0000); sponza-cloth is bit-identical. D3D12 OMM on and off: max 1.3e-5 on Sponza, sponza-cloth bit-identical. D3D12 against Vulkan, Sponza: ratio 0.9993, z -3.90, worst block 0.9967, as in the first comparison table and the same with OMM on or off. sponza-cloth fails D3D12 against Vulkan (worst block 0.964, z -1.02) before and after this change, and with OMM on or off. It isn't in `backend_compare.py`'s list. The cause is not traced; it is open in the roadmap. `backend_compare.py` on the new exe passes all 12 scenes. Every ratio, z, worst block and RMSE equals the first comparison table's, Sponza included. One run of Sponza timed 7.54 ms on D3D12 and 9.76 ms on Vulkan.
+
+**Checks.** `verify.ps1 -Release -Backend vulkan` passes with the validation layer on: 416 unit tests, among them `micromap_declaration` for the patch. The self-test ran 478 frames with every scene file, Sponza and sponza-cloth included, and raised no validation message. Oracle GPU/CPU 0.9996 / 1.0061 / 0.9861. `verify.ps1 -Release` (D3D12) passes too.
+
 
 ## First comparison table (2026-11-17)
 

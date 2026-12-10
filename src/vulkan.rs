@@ -72,6 +72,9 @@ pub struct Device {
     /// Ray query and acceleration structures are on. Without them the device only displays:
     /// the CPU renderer fills the view (`GpuState::ray_tracing`).
     pub ray_tracing: bool,
+    /// `VK_EXT_opacity_micromap` is on: alpha-tested meshes get micromaps (`Gpu::rebuild_scene`,
+    /// as D3D12's `omm_blas`). Off where the device lacks it, or with `CAUSTICA_NO_OMM=1`.
+    pub micromap: Option<ext::opacity_micromap::Device>,
 }
 
 /// What tracing needs on top of what displaying needs; a device without them still opens,
@@ -192,6 +195,25 @@ impl Device {
                 if hdr_metadata {
                     extensions.push(ext::hdr_metadata::NAME.as_ptr());
                 }
+                // Opacity micromaps for alpha-tested meshes (engine-notes "D3D12 phase-out"):
+                // the builds in `Gpu::rebuild_scene`, and the tracers' SPIR-V declares the
+                // capability (`layout::declare_micromaps`), as D3D12 sets a pipeline flag.
+                let omm = rt
+                    && std::env::var_os("CAUSTICA_NO_OMM").is_none_or(|v| v != "1")
+                    && offered
+                        .iter()
+                        .any(|o| o.extension_name_as_c_str() == Ok(ext::opacity_micromap::NAME))
+                    && {
+                        let mut f = vk::PhysicalDeviceOpacityMicromapFeaturesEXT::default();
+                        instance.get_physical_device_features2(
+                            phys,
+                            &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut f),
+                        );
+                        f.micromap != 0
+                    };
+                if omm {
+                    extensions.push(ext::opacity_micromap::NAME.as_ptr());
+                }
                 // The upscalers run on traced frames only.
                 let upscalers = if rt {
                     gpu::upscale::required_extensions(true, instance.handle(), phys)
@@ -259,6 +281,8 @@ impl Device {
                 let mut fas = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default()
                     .acceleration_structure(true);
                 let mut frq = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
+                let mut fomm =
+                    vk::PhysicalDeviceOpacityMicromapFeaturesEXT::default().micromap(true);
                 let core = vk::PhysicalDeviceFeatures::default()
                     .shader_int64(rt)
                     .shader_int16(has_int16 != 0)
@@ -284,24 +308,38 @@ impl Device {
                 if mutable {
                     info = info.push_next(&mut fmut);
                 }
+                if omm {
+                    info = info.push_next(&mut fomm);
+                }
                 let device = instance
                     .create_device(phys, &info, None)
                     .context("vkCreateDevice")?;
-                Ok((phys, family, name, device, anisotropy, hdr_metadata, rt))
+                let micromap = omm.then(|| ext::opacity_micromap::Device::new(&instance, &device));
+                Ok((
+                    phys,
+                    family,
+                    name,
+                    device,
+                    anisotropy,
+                    hdr_metadata,
+                    rt,
+                    micromap,
+                ))
             })();
-            let (phys, family, name, device, anisotropy, hdr_metadata, ray_tracing) = match made {
-                Ok(m) => m,
-                Err(e) => {
-                    if let Some(s) = surface {
-                        surface_fn.destroy_surface(s, None);
+            let (phys, family, name, device, anisotropy, hdr_metadata, ray_tracing, micromap) =
+                match made {
+                    Ok(m) => m,
+                    Err(e) => {
+                        if let Some(s) = surface {
+                            surface_fn.destroy_surface(s, None);
+                        }
+                        if let Some((fns, messenger)) = &debug {
+                            fns.destroy_debug_utils_messenger(*messenger, None);
+                        }
+                        instance.destroy_instance(None);
+                        return Err(e);
                     }
-                    if let Some((fns, messenger)) = &debug {
-                        fns.destroy_debug_utils_messenger(*messenger, None);
-                    }
-                    instance.destroy_instance(None);
-                    return Err(e);
-                }
-            };
+                };
             let queue = device.get_device_queue(family, 0);
             let memory = instance.get_physical_device_memory_properties(phys);
             Ok((
@@ -319,6 +357,7 @@ impl Device {
                     anisotropy,
                     hdr_metadata,
                     ray_tracing,
+                    micromap,
                 },
                 surface,
             ))

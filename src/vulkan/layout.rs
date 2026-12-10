@@ -70,6 +70,45 @@ pub fn shader_key<'a>(modules: impl IntoIterator<Item = &'a [u8]>) -> u64 {
     })
 }
 
+/// Declares the `RayTracingOpacityMicromapEXT` capability (and its `SPV_EXT_opacity_micromap`
+/// extension) in a module that uses ray queries. The Vulkan spec says ray queries read
+/// micromaps whenever `VK_EXT_opacity_micromap` is on, but NVIDIA's driver (621.14, 2026-12-10)
+/// ignores them in a module without the capability: forcing every micromap state changed no
+/// pixel (engine-notes "D3D12 phase-out"). DXC has no switch for it outside SM 6.9's
+/// `RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS`, and the capability is only valid with the extension
+/// enabled, so it is added here when the device has micromaps on, as D3D12's pipeline flag.
+pub fn declare_micromaps(code: &mut Vec<u32>) {
+    const OP_EXTENSION: u32 = 10;
+    const OP_CAPABILITY: u32 = 17;
+    const RAY_QUERY: u32 = 4472;
+    const OPACITY_MICROMAP: u32 = 5381;
+    let mut capabilities = vec![];
+    let mut at = 5;
+    while let Some(&word) = code.get(at) {
+        let count = (word >> 16) as usize;
+        if word & 0xffff != OP_CAPABILITY || count < 2 {
+            break;
+        }
+        capabilities.push(code.get(at + 1).copied().unwrap_or(0));
+        at += count;
+    }
+    if !capabilities.contains(&RAY_QUERY) || capabilities.contains(&OPACITY_MICROMAP) {
+        return;
+    }
+    // OpExtension goes after every OpCapability; the new OpCapability first of all.
+    let mut name = b"SPV_EXT_opacity_micromap".to_vec();
+    name.resize((name.len() + 4) & !3, 0);
+    let words: Vec<u32> = name
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| u32::from_le_bytes(c))
+        .collect();
+    let extension = std::iter::once(((words.len() as u32 + 1) << 16) | OP_EXTENSION).chain(words);
+    code.splice(at..at, extension);
+    code.splice(5..5, [(2 << 16) | OP_CAPABILITY, OPACITY_MICROMAP]);
+}
+
 fn fnv1a(data: &[u8]) -> u64 {
     data.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
         (h ^ b as u64).wrapping_mul(0x0100_0000_01b3)
@@ -288,7 +327,10 @@ impl Layout {
         flags: vk::PipelineCreateFlags,
     ) -> Result<vk::Pipeline> {
         unsafe {
-            let code = ash::util::read_spv(&mut std::io::Cursor::new(spv))?;
+            let mut code = ash::util::read_spv(&mut std::io::Cursor::new(spv))?;
+            if d.micromap.is_some() {
+                declare_micromaps(&mut code);
+            }
             let module = d
                 .device
                 .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
@@ -455,6 +497,53 @@ mod tests {
         b.extend_from_slice(&uuid);
         b.extend_from_slice(b"driver data");
         b
+    }
+
+    /// The capability goes first, the extension after the last OpCapability; modules without
+    /// ray queries, or with the capability already, are left alone.
+    #[test]
+    fn micromap_declaration() {
+        let header = [0x0723_0203, 0x0001_0600, 0, 100, 0];
+        let ext = |name: &[u8]| {
+            let mut n = name.to_vec();
+            n.resize((n.len() + 4) & !3, 0);
+            let w: Vec<u32> = n
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| u32::from_le_bytes(c))
+                .collect();
+            std::iter::once(((w.len() as u32 + 1) << 16) | 10)
+                .chain(w)
+                .collect::<Vec<u32>>()
+        };
+        let cap = |c: u32| [(2 << 16) | 17, c];
+        let memory_model = [(3 << 16) | 14, 0, 1];
+        let module = |caps: &[u32]| -> Vec<u32> {
+            let mut m = header.to_vec();
+            caps.iter().for_each(|&c| m.extend(cap(c)));
+            m.extend(ext(b"SPV_KHR_ray_query"));
+            m.extend(memory_model);
+            m
+        };
+        let mut code = module(&[1, 4472]);
+        declare_micromaps(&mut code);
+        let mut want = header.to_vec();
+        for c in [5381, 1, 4472] {
+            want.extend(cap(c));
+        }
+        want.extend(ext(b"SPV_EXT_opacity_micromap"));
+        want.extend(ext(b"SPV_KHR_ray_query"));
+        want.extend(memory_model);
+        assert_eq!(code, want);
+        // Applying it twice changes nothing more.
+        declare_micromaps(&mut code);
+        assert_eq!(code, want);
+        // No ray queries: unchanged.
+        let mut plain = module(&[1]);
+        let before = plain.clone();
+        declare_micromaps(&mut plain);
+        assert_eq!(plain, before);
     }
 
     #[test]

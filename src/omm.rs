@@ -1,4 +1,5 @@
-//! Opacity micromaps for alpha-tested meshes (track 20a (a), DXR 1.2).
+//! Opacity micromaps for alpha-tested meshes (track 20a (a), DXR 1.2; on Vulkan
+//! `VK_EXT_opacity_micromap`, the same data: `Device::build_micromap` in `vulkan/res.rs`).
 //!
 //! The shader's alpha test (`alpha_hole` in pathtrace.hlsl) reads the base map's alpha at mip 0
 //! through a wrapping linear sampler and calls a hit a hole when it is below the cutoff. Each

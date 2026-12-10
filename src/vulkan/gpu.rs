@@ -3,7 +3,9 @@
 //! scene resources they need; the upscalers are D3D12-only for now.
 use super::gui::Gui;
 use super::layout::{Layout, SET0_BUFFERS};
-use super::res::{Accel, Buffer, COLOR, Image, full_barrier, triangles};
+use super::res::{
+    Accel, Buffer, COLOR, Image, Micromap, full_barrier, micromap_triangles, triangles,
+};
 use std::collections::HashMap;
 
 mod passes;
@@ -48,10 +50,107 @@ struct Scene {
     statics: Option<Buffer>,
     groups: Vec<(plan::GroupKey, Accel)>,
     meshes: Option<Buffer>,
-    /// BLAS, first vertex and triangle count by `blas_key`.
-    mesh_blas: HashMap<String, (Accel, u32, usize)>,
+    /// BLAS, first vertex, triangle count and opacity micromaps by `blas_key`.
+    mesh_blas: HashMap<String, MeshBlas>,
     sdf: Option<(Accel, Buffer)>,
     tlas: Option<super::res::Tlas>,
+}
+
+/// A mesh's BLAS, its range in the mesh vertex buffer, and the micromap array its triangles
+/// link to (alpha-tested meshes, `plan::visible_meshes`), which must outlive it.
+struct MeshBlas {
+    accel: Accel,
+    first: u32,
+    count: usize,
+    omm: Option<Micromap>,
+}
+
+impl Device {
+    unsafe fn free_mesh_blas(&self, fns: &khr::acceleration_structure::Device, m: MeshBlas) {
+        unsafe {
+            self.free_accel(fns, m.accel);
+            if let Some(omm) = m.omm {
+                self.free_micromap(omm);
+            }
+        }
+    }
+}
+
+/// As D3D12's `omm_blas` (track 20a (a)): a BLAS, built for compaction, whose triangles link to
+/// opacity micromaps from the base map's alpha (`omm::build`), with the micromap array it needs.
+/// A plain BLAS when there is nothing to build.
+unsafe fn omm_blas(
+    d: &Device,
+    fns: &khr::acceleration_structure::Device,
+    address: u64,
+    count: usize,
+    uvs: &[[f32; 2]],
+    map: &crate::mesh::Map,
+    cutoff: f32,
+) -> Result<(Accel, Option<Micromap>)> {
+    unsafe {
+        let ty = vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL;
+        let n = count as u32;
+        let Some(mut maps) = crate::omm::build(uvs, map.width, map.height, &map.rgba, cutoff)
+            .filter(|m| m.index.len() == count)
+        else {
+            let plain = triangles(address, n, false);
+            return Ok((d.build_accel(fns, ty, &[plain], &[n], true)?, None));
+        };
+        // Every triangle settled by a special index still needs an array to link: one unused
+        // level-1 micromap.
+        if maps.is_trivial() {
+            maps.data.extend([0; 4]);
+            maps.descs.push((0, 1));
+        }
+        let micromap = d.build_micromap(&maps)?;
+        // How many triangles use a micromap of each level (special indices don't count).
+        let format = vk::OpacityMicromapFormatEXT::TYPE_4_STATE.as_raw() as u32;
+        let mut usage: Vec<vk::MicromapUsageEXT> = vec![];
+        for &(_, level) in maps
+            .index
+            .iter()
+            .filter_map(|&i| maps.descs.get(i as usize))
+        {
+            match usage.iter_mut().find(|u| u.subdivision_level == level) {
+                Some(u) => u.count += 1,
+                None => usage.push(vk::MicromapUsageEXT {
+                    count: 1,
+                    subdivision_level: level,
+                    format,
+                }),
+            }
+        }
+        let index = d.upload(
+            bytemuck::cast_slice(&maps.index),
+            vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,
+        );
+        let index = match index {
+            Ok(i) => i,
+            Err(e) => {
+                d.free_micromap(micromap);
+                return Err(e);
+            }
+        };
+        let mut link = vk::AccelerationStructureTrianglesOpacityMicromapEXT::default()
+            .index_type(vk::IndexType::UINT32)
+            .index_buffer(vk::DeviceOrHostAddressConstKHR {
+                device_address: index.address,
+            })
+            .index_stride(4)
+            .usage_counts(&usage)
+            .micromap(micromap.handle);
+        let geometry = micromap_triangles(address, n, &mut link);
+        let blas = d.build_accel(fns, ty, &[geometry], &[n], true);
+        d.free_buffer(index);
+        match blas {
+            Ok(a) => Ok((a, Some(micromap))),
+            Err(e) => {
+                d.free_micromap(micromap);
+                Err(e)
+            }
+        }
+    }
 }
 
 /// The pipelines a display-only device creates: no ray queries in them.
@@ -350,9 +449,15 @@ impl Gpu {
             // get the device only, not our queue, so the progress frames' submits don't race them.
             struct Threaded(upscale::Upscalers);
             unsafe impl Send for Threaded {}
+            // The tracers' modules differ with micromaps on (`layout::declare_micromaps`).
+            let omm_key = if device.micromap.is_some() {
+                0x6f6d6d
+            } else {
+                0
+            };
             layout.open_cache(
                 &device,
-                super::layout::shader_key(list.iter().map(|&(_, code, _)| code)),
+                super::layout::shader_key(list.iter().map(|&(_, code, _)| code)) ^ omm_key,
             );
             let device_ref = &device;
             let done = std::sync::atomic::AtomicUsize::new(0);
@@ -585,8 +690,8 @@ impl Gpu {
             for (_, a) in sc.groups {
                 d.free_accel(fns, a);
             }
-            for (_, (a, _, _)) in sc.mesh_blas {
-                d.free_accel(fns, a);
+            for (_, m) in sc.mesh_blas {
+                d.free_mesh_blas(fns, m);
             }
             if let Some((a, b)) = sc.sdf {
                 d.free_accel(fns, a);
@@ -656,7 +761,9 @@ impl Gpu {
             }
             // One BLAS per distinct mesh in object space, rebuilt only when the set of meshes
             // changes; a BLAS holds its own copy of the triangles, so ones already built are reused.
-            let visible = plan::visible_meshes(s, &packed, false);
+            // An alpha-tested object whose material needs no other per-candidate test gets a BLAS
+            // with opacity micromaps, keyed by mesh, base map and cutoff (as D3D12).
+            let visible = plan::visible_meshes(s, &packed, d.micromap.is_some());
             let mut wanted: Vec<&str> = visible.iter().map(|v| v.blas_key.as_str()).collect();
             wanted.sort_unstable();
             wanted.dedup();
@@ -667,13 +774,13 @@ impl Gpu {
                 let mut ranges = HashMap::new();
                 let mut order = vec![];
                 let mut vertices: Vec<Vertex> = vec![];
-                for v in &visible {
+                for (i, v) in visible.iter().enumerate() {
                     if ranges.contains_key(&v.blas_key) {
                         continue;
                     }
                     ranges.insert(
                         v.blas_key.clone(),
-                        (vertices.len() as u32, v.source.len() / 3),
+                        (vertices.len() as u32, v.source.len() / 3, i),
                     );
                     order.push(v.blas_key.clone());
                     let uv = plan::mesh_uvs(&s.objects[v.index], v.source.len());
@@ -697,32 +804,59 @@ impl Gpu {
                 let mut old = std::mem::take(&mut sc.mesh_blas);
                 let mut fresh = vec![];
                 for key in order {
-                    let (first, count) = ranges[&key];
-                    if let Some((a, _, _)) = old.remove(&key) {
-                        sc.mesh_blas.insert(key, (a, first, count));
+                    let (first, count, i) = ranges[&key];
+                    if let Some(m) = old.remove(&key) {
+                        let m = MeshBlas { first, count, ..m };
+                        sc.mesh_blas.insert(key, m);
                         continue;
                     }
-                    let geometry =
-                        triangles(meshes.address + first as u64 * stride, count as u32, false);
-                    // A simulating cloth gets a new mesh each step: no compaction submit.
-                    let compact = !key.contains("cloth:");
-                    let a = d.build_accel(fns, blas_ty, &[geometry], &[count as u32], compact)?;
+                    let address = meshes.address + first as u64 * stride;
+                    let v = &visible[i];
+                    let (accel, omm, compact) = match &v.omm {
+                        Some((map, cutoff)) => {
+                            let uvs = plan::mesh_uvs(&s.objects[v.index], v.source.len());
+                            let (a, omm) = omm_blas(d, fns, address, count, &uvs, map, *cutoff)?;
+                            (a, omm, true)
+                        }
+                        None => {
+                            let geometry = triangles(address, count as u32, false);
+                            // A simulating cloth gets a new mesh each step: no compaction submit.
+                            let compact = !key.contains("cloth:");
+                            let a =
+                                d.build_accel(fns, blas_ty, &[geometry], &[count as u32], compact)?;
+                            (a, None, compact)
+                        }
+                    };
+                    let m = MeshBlas {
+                        accel,
+                        first,
+                        count,
+                        omm,
+                    };
                     if compact {
-                        fresh.push((key, a, first, count));
+                        fresh.push((key, m));
                     } else {
-                        sc.mesh_blas.insert(key, (a, first, count));
+                        sc.mesh_blas.insert(key, m);
                     }
                 }
-                for (_, (a, _, _)) in old {
-                    d.free_accel(fns, a);
+                for (_, m) in old {
+                    d.free_mesh_blas(fns, m);
                 }
+                // Compaction copies each BLAS; a compacted copy links the same micromaps.
                 let (rest, accels): (Vec<_>, Vec<_>) = fresh
                     .into_iter()
-                    .map(|(key, a, first, count)| ((key, first, count), a))
+                    .map(|(key, m)| ((key, m.first, m.count, m.omm), m.accel))
                     .unzip();
-                for ((key, first, count), a) in rest.into_iter().zip(d.compact_accels(fns, accels)?)
+                for ((key, first, count, omm), accel) in
+                    rest.into_iter().zip(d.compact_accels(fns, accels)?)
                 {
-                    sc.mesh_blas.insert(key, (a, first, count));
+                    let m = MeshBlas {
+                        accel,
+                        first,
+                        count,
+                        omm,
+                    };
+                    sc.mesh_blas.insert(key, m);
                 }
                 sc.meshes = Some(meshes);
             }
@@ -755,7 +889,7 @@ impl Gpu {
             let (instances, table, triangle_count) =
                 plan::instances(s, &packed, &keys, &visible, &|k| {
                     let m = &sc.mesh_blas[k];
-                    (m.1, m.2)
+                    (m.first, m.count)
                 });
             let descs: Vec<vk::AccelerationStructureInstanceKHR> = instances
                 .iter()
@@ -763,7 +897,7 @@ impl Gpu {
                 .map(|(id, inst)| {
                     let blas = match inst.blas {
                         plan::Blas::Static(i) => &sc.groups[i].1,
-                        plan::Blas::Mesh(k) => &sc.mesh_blas[k].0,
+                        plan::Blas::Mesh(k) => &sc.mesh_blas[k].accel,
                         plan::Blas::Sdf => &sc.sdf.as_ref().expect("procedural BLAS").0,
                     };
                     let opacity = match inst.opacity {

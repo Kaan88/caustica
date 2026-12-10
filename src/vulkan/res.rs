@@ -2,7 +2,7 @@
 //! one-shot submits, and acceleration structures. One allocation per resource: the renderer
 //! holds a few dozen.
 use super::Device;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use ash::{khr, vk};
 
 pub struct Buffer {
@@ -26,6 +26,13 @@ pub struct Accel {
     pub handle: vk::AccelerationStructureKHR,
     pub buffer: Buffer,
     pub address: u64,
+}
+
+/// An opacity micromap array (D3D12's OMM array) in its own storage. Every BLAS linked to it
+/// references it, so it is freed only with them.
+pub struct Micromap {
+    pub handle: vk::MicromapEXT,
+    buffer: Buffer,
 }
 
 /// The TLAS with what a refit reuses: its scratch (sized for build and update), the instance
@@ -640,6 +647,112 @@ impl Device {
         }
     }
 
+    /// Builds the opacity micromap array of `maps` (`omm::build`: 4-state micromaps, as
+    /// D3D12's `omm_blas`) and waits. Needs `Device::micromap`.
+    pub unsafe fn build_micromap(&self, maps: &crate::omm::Micromaps) -> Result<Micromap> {
+        unsafe {
+            let fp = self
+                .micromap
+                .as_ref()
+                .context("opacity micromaps are off")?
+                .fp();
+            let format = vk::OpacityMicromapFormatEXT::TYPE_4_STATE.as_raw() as u32;
+            let input = vk::BufferUsageFlags::MICROMAP_BUILD_INPUT_READ_ONLY_EXT;
+            let data = self.upload(&maps.data, input)?;
+            // VkMicromapTriangleEXT: data offset (u32), level (u16), format (u16): 8 bytes, the
+            // same layout as D3D12's OMM descs.
+            let tris: Vec<u32> = maps
+                .descs
+                .iter()
+                .flat_map(|&(offset, level)| [offset, level | format << 16])
+                .collect();
+            let tris = self.upload(bytemuck::cast_slice(&tris), input)?;
+            if !(data.address.is_multiple_of(256) && tris.address.is_multiple_of(256)) {
+                self.free_buffer(data);
+                self.free_buffer(tris);
+                anyhow::bail!("micromap inputs not 256-byte aligned");
+            }
+            let usage: Vec<vk::MicromapUsageEXT> = maps
+                .histogram()
+                .into_iter()
+                .map(|(level, count)| vk::MicromapUsageEXT {
+                    count,
+                    subdivision_level: level,
+                    format,
+                })
+                .collect();
+            let mut info = vk::MicromapBuildInfoEXT::default()
+                .ty(vk::MicromapTypeEXT::OPACITY_MICROMAP)
+                .flags(vk::BuildMicromapFlagsEXT::PREFER_FAST_TRACE)
+                .mode(vk::BuildMicromapModeEXT::BUILD)
+                .usage_counts(&usage);
+            let mut sizes = vk::MicromapBuildSizesInfoEXT::default();
+            (fp.get_micromap_build_sizes_ext)(
+                self.device.handle(),
+                vk::AccelerationStructureBuildTypeKHR::DEVICE,
+                &info,
+                &mut sizes,
+            );
+            ensure!(
+                sizes.micromap_size > 0,
+                "the driver reports no size for an opacity micromap array"
+            );
+            let buffer = self.buffer(
+                sizes.micromap_size,
+                vk::BufferUsageFlags::MICROMAP_STORAGE_EXT,
+                false,
+            )?;
+            let mut handle = vk::MicromapEXT::null();
+            (fp.create_micromap_ext)(
+                self.device.handle(),
+                &vk::MicromapCreateInfoEXT::default()
+                    .buffer(buffer.handle)
+                    .size(sizes.micromap_size)
+                    .ty(vk::MicromapTypeEXT::OPACITY_MICROMAP),
+                std::ptr::null(),
+                &mut handle,
+            )
+            .result()?;
+            // Scratch addresses must be aligned (256 covers every driver's minimum).
+            let scratch = self.buffer(
+                sizes.build_scratch_size + 256,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                false,
+            )?;
+            info = info
+                .dst_micromap(handle)
+                .data(vk::DeviceOrHostAddressConstKHR {
+                    device_address: data.address,
+                })
+                .scratch_data(vk::DeviceOrHostAddressKHR {
+                    device_address: scratch.address.next_multiple_of(256),
+                })
+                .triangle_array(vk::DeviceOrHostAddressConstKHR {
+                    device_address: tris.address,
+                })
+                .triangle_array_stride(8);
+            let built = self.one_shot(|cmd| (fp.cmd_build_micromaps_ext)(cmd, 1, &info));
+            for b in [data, tris, scratch] {
+                self.free_buffer(b);
+            }
+            let micromap = Micromap { handle, buffer };
+            if let Err(e) = built {
+                self.free_micromap(micromap);
+                return Err(e);
+            }
+            Ok(micromap)
+        }
+    }
+
+    pub unsafe fn free_micromap(&self, m: Micromap) {
+        unsafe {
+            if let Some(fns) = &self.micromap {
+                (fns.fp().destroy_micromap_ext)(self.device.handle(), m.handle, std::ptr::null());
+            }
+            self.free_buffer(m.buffer);
+        }
+    }
+
     pub unsafe fn free_tlas(&self, fns: &khr::acceleration_structure::Device, t: Tlas) {
         unsafe {
             if let Some(a) = t.accel {
@@ -666,6 +779,37 @@ pub fn triangles<'a>(
     count: u32,
     opaque: bool,
 ) -> vk::AccelerationStructureGeometryKHR<'a> {
+    geometry(triangle_data(address, count), opaque)
+}
+
+/// `triangles`, non-opaque, linked to an opacity micromap array: per triangle a micromap or a
+/// special index (`link`, as D3D12's OMM linkage).
+pub fn micromap_triangles<'a>(
+    address: u64,
+    count: u32,
+    link: &'a mut vk::AccelerationStructureTrianglesOpacityMicromapEXT<'a>,
+) -> vk::AccelerationStructureGeometryKHR<'a> {
+    geometry(triangle_data(address, count).push_next(link), false)
+}
+
+fn triangle_data<'a>(
+    address: u64,
+    count: u32,
+) -> vk::AccelerationStructureGeometryTrianglesDataKHR<'a> {
+    vk::AccelerationStructureGeometryTrianglesDataKHR::default()
+        .vertex_format(vk::Format::R32G32B32_SFLOAT)
+        .vertex_data(vk::DeviceOrHostAddressConstKHR {
+            device_address: address,
+        })
+        .vertex_stride(size_of::<crate::scene::Vertex>() as u64)
+        .max_vertex((count * 3).saturating_sub(1))
+        .index_type(vk::IndexType::NONE_KHR)
+}
+
+fn geometry<'a>(
+    triangles: vk::AccelerationStructureGeometryTrianglesDataKHR<'a>,
+    opaque: bool,
+) -> vk::AccelerationStructureGeometryKHR<'a> {
     vk::AccelerationStructureGeometryKHR::default()
         .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
         .flags(if opaque {
@@ -673,14 +817,5 @@ pub fn triangles<'a>(
         } else {
             vk::GeometryFlagsKHR::empty()
         })
-        .geometry(vk::AccelerationStructureGeometryDataKHR {
-            triangles: vk::AccelerationStructureGeometryTrianglesDataKHR::default()
-                .vertex_format(vk::Format::R32G32B32_SFLOAT)
-                .vertex_data(vk::DeviceOrHostAddressConstKHR {
-                    device_address: address,
-                })
-                .vertex_stride(size_of::<crate::scene::Vertex>() as u64)
-                .max_vertex((count * 3).saturating_sub(1))
-                .index_type(vk::IndexType::NONE_KHR),
-        })
+        .geometry(vk::AccelerationStructureGeometryDataKHR { triangles })
 }
