@@ -29,7 +29,7 @@ env:
 jobs:
   windows:
     runs-on: >-
-      ${{ vars.KWEB_VM_ENABLED == 'true' &&
+      ${{ vars.KWEB_VM_WINDOWS_WINDOWS == 'true' &&
         github.actor == 'Kaan88' && github.triggering_actor == 'Kaan88' &&
         github.event_name == 'push' && github.ref == 'refs/heads/main' &&
         fromJSON('["self-hosted","kweb-vm","windows"]') ||
@@ -147,7 +147,7 @@ jobs:
   # (a fresh install renders them on first open).
   linux:
     runs-on: >-
-      ${{ vars.KWEB_VM_ENABLED == 'true' &&
+      ${{ vars.KWEB_VM_LINUX_LINUX == 'true' &&
         github.actor == 'Kaan88' && github.triggering_actor == 'Kaan88' &&
         github.event_name == 'push' && github.ref == 'refs/heads/main' &&
         fromJSON('["self-hosted","kweb-vm","linux"]') ||
