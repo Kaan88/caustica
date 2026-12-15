@@ -6,7 +6,7 @@
 #   git tag v0.14.0 && git push origin v0.14.0
 # The tag must equal Cargo.toml's version (the jobs fail otherwise). A manual run
 # (workflow_dispatch) on any branch builds all packages as workflow artifacts, no release.
-# tools/release.ps1 stays as the local fallback. Standard GitHub-hosted runners only.
+# tools/release.ps1 stays as the local fallback. Packaging and releases always use GitHub-hosted runners.
 name: CI
 on:
   push:
@@ -28,11 +28,17 @@ env:
   NFPM_SHA256: 2afaa5ffb5e3493402e31e7c67a5a1fb42133e3f66fc315ca0051934125561c7
 jobs:
   windows:
-    runs-on: windows-latest
+    runs-on: >-
+      ${{ vars.KWEB_VM_ENABLED == 'true' &&
+        github.actor == 'Kaan88' && github.triggering_actor == 'Kaan88' &&
+        github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+        fromJSON('["self-hosted","kweb-vm","windows"]') ||
+        'windows-latest' }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
       # Pinned to the owner's local toolchain, so CI clippy flags what local clippy flags.
       - uses: dtolnay/rust-toolchain@1.100.0
         with:
@@ -42,7 +48,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: vendor
-          key: vendor-${{ hashFiles('tools/setup.ps1') }}
+          key: vendor-${{ runner.environment }}-${{ hashFiles('tools/setup.ps1') }}
       - name: Fetch SDKs
         shell: pwsh
         run: ./tools/setup.ps1 -SkipBuild
@@ -140,11 +146,17 @@ jobs:
   # on the runner: the tests are CPU-only, and the AppImage ships without prebuilt thumbnails
   # (a fresh install renders them on first open).
   linux:
-    runs-on: ubuntu-24.04
+    runs-on: >-
+      ${{ vars.KWEB_VM_ENABLED == 'true' &&
+        github.actor == 'Kaan88' && github.triggering_actor == 'Kaan88' &&
+        github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+        fromJSON('["self-hosted","kweb-vm","linux"]') ||
+        'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
       # Pinned to the owner's local toolchain, so CI clippy flags what local clippy flags.
       - uses: dtolnay/rust-toolchain@1.100.0
         with:
@@ -152,14 +164,26 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev libudev-dev \
+          packages=(
+            pkg-config libssl-dev libudev-dev
             libxkbcommon-dev libwayland-dev libx11-dev unzip
+          )
+          if [[ "${{ runner.environment }}" == github-hosted ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${packages[@]}"
+          else
+            for package in "${packages[@]}"; do
+              [[ $(dpkg-query -W -f='${db:Status-Status}' "$package") == installed ]] || {
+                echo "::error::Missing preinstalled package: $package"
+                exit 1
+              }
+            done
+          fi
       # DXC (SPIR-V), OIDN, the DLSS and XeSS headers and the Vulkan headers.
       - uses: actions/cache@v4
         with:
           path: vendor
-          key: vendor-linux-${{ hashFiles('tools/setup.sh') }}
+          key: vendor-${{ runner.environment }}-linux-${{ hashFiles('tools/setup.sh') }}
       - name: Fetch SDKs
         run: sh tools/setup.sh
       - name: Version
