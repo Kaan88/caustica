@@ -274,7 +274,7 @@ impl App {
                     "Exporting video (CPU)"
                 },
                 progress,
-                left: (progress > 0.01).then(|| (elapsed * (1. - progress) / progress) as u64),
+                left: (progress > 0.01).then_some((elapsed * (1. - progress) / progress) as u64),
                 frame: None,
             });
         }

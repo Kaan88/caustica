@@ -26,7 +26,7 @@ Moved out of `CLAUDE.md` on 2026-11-02 (unchanged text). Paths are relative to t
 ### Machine (2026-10-29)
 
 - Hardware and drivers: RTX 4070 Ti SUPER 16 GB, driver 616.64, Windows 11.
-- Toolchain: Rust 1.100.0 MSVC, DXC from Windows SDK 10.0.26100, Python 3.13 with numpy and Pillow (for `tools/rr_stability.py`).
+- Toolchain: Rust 1.101.0 MSVC, DXC from Windows SDK 10.0.26100, Python 3.13 with numpy and Pillow (for `tools/rr_stability.py`).
 - Cargo build dir (2026-12-10): `~/.cargo/config.toml` sets `build.build-dir` to `D:\cargo-build\<workspace hash>`, so intermediates and test binaries live outside `target`.
   - build.rs still copies the runtime DLLs beside the exe (`profile_dir`, `runtime_copy`). If the target dir isn't `target`, give it with `CARGO_TARGET_DIR`, not `--target-dir`.
   - `target` and `target/validation` share one build dir, so switching between them reruns build.rs (shaders and bridges recompile).
