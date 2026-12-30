@@ -1,11 +1,13 @@
 # Track 20a step 1: baseline sweep. Writes captures/perf/baseline.csv (rename it to keep a run).
 # Run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/perf_baseline.ps1 [-Backend d3d12|vulkan]
 # -Backend picks the renderer (default: the exe's own, D3D12 on Windows) and writes baseline-<backend>.csv.
+# The last column is the renderer that ran, from RENDER_OK. A run on another renderer than -Backend,
+# one the CPU traced, or an --rr run whose RR did not start is reported and left out.
 param([string]$Exe = "target/validation/release/caustica.exe", [int]$Frames = 300, [ValidateSet("", "d3d12", "vulkan")][string]$Backend = "")
 $out = if ($Backend) {"captures/perf/baseline-$Backend.csv"} else {"captures/perf/baseline.csv"}
 New-Item -ItemType Directory -Force (Split-Path $out) | Out-Null
 $backendArg = if ($Backend) {"--$Backend "} else {""}
-"case,mode,extra,gpu_ms,frame_ms,fence_wait_ms,trace_ms,reconstruct_ms,display_ms,ui_ms" | Set-Content $out -Encoding utf8
+"case,mode,extra,gpu_ms,frame_ms,fence_wait_ms,trace_ms,reconstruct_ms,display_ms,ui_ms,backend" | Set-Content $out -Encoding utf8
 $cases = @(
   @{n="p0-classic"; a="--preset 0"}, @{n="p13-bunny"; a="--preset 13"},
   @{n="p17-mirror-corridor"; a="--preset 17"}, @{n="p21-neon"; a="--preset 21"},
@@ -28,7 +30,12 @@ foreach ($r in $runs) {
   if (-not $p.WaitForExit(180000)) { $p.Kill(); Write-Host "TIMEOUT: $appArgs"; continue }
   $line = (Get-Content $tmp | Select-String "RENDER_OK").Line
   if (-not $line) { Write-Host "FAILED: $appArgs"; Get-Content "$tmp.err" | Select-Object -Last 5; continue }
+  $ran = [regex]::Match($line, "backend=(\w+)").Groups[1].Value
+  $why = if ($line -match "tracer=cpu" -or (Select-String -Quiet -SimpleMatch "CPU_VIEW " $tmp)) {"the CPU traced it"}
+    elseif ($Backend -and $ran -ne $Backend) {"it ran on '$ran', not $Backend"}
+    elseif ($r[2] -eq "--rr" -and $line -notmatch " rr=true ") {"Ray Reconstruction did not run"}
+  if ($why) { Write-Host "LEFT OUT, ${why}: $appArgs"; continue }
   $v = foreach ($k in "gpu_ms_mean","frame_ms_mean","fence_wait_ms_mean","trace_ms_mean","reconstruct_ms_mean","display_ms_mean","ui_ms_mean") { [regex]::Match($line, "$k=([\d.]+)").Groups[1].Value }
-  "$($r[0]),$($r[2].TrimStart('-')),$($r[3] -replace ',',';'),$($v -join ',')" | Add-Content $out -Encoding utf8
+  "$($r[0]),$($r[2].TrimStart('-')),$($r[3] -replace ',',';'),$($v -join ','),$ran" | Add-Content $out -Encoding utf8
 }
 Get-Content $out

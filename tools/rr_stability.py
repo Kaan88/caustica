@@ -6,9 +6,12 @@ Run from any directory: python native/tools/rr_stability.py
 import argparse
 import json
 from pathlib import Path
-import subprocess
+import sys
 import numpy as np
 from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from caustica_run import measured  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -63,10 +66,11 @@ def main():
     command = [str(args.exe.resolve()), *([f"--{args.backend}"] if args.backend else []), "--headless", "--frames", "96",
                "--width", "640", "--height", "480", "--require-rr", "--debug",
                "--settings", str(settings), "--capture-sequence", str(sequence)]
-    subprocess.run(command, cwd=ROOT, check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    # Fails unless the GPU traced on the renderer asked for.
+    fields = measured(command, args.backend, ROOT)
     metrics, mean = analyze(sequence)
     Image.fromarray(np.uint8(np.clip(mean, 0, 1) * 255)).save(output / "mean.png")
-    report = {"after": metrics}
+    report = {"backend": fields.get("backend"), "after": metrics}
     if args.before:
         baseline, _ = analyze(args.before.resolve())
         report["before"] = baseline

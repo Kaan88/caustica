@@ -11,8 +11,10 @@ The test is statistical. d = GPU - CPU luminance per pixel; the scene structure 
 what is left is the noise of both renders, so the standard error of the image mean of d is
 std(d) / sqrt(pixels) (pixels are independent samples). A scene fails when its mean differs by
 more than --z standard errors AND by more than --floor relative (so a long render doesn't fail
-on a 0.05% float difference), or when one block of an 8 x 8 grid does (a localized bias that
-the whole-image mean hides). Prints one line per scene; exits 1 if any failed.
+on a 0.05% float difference), or when any block of an 8 x 8 grid does by more than --z + 1 and ten
+times --floor (a localized bias that the whole-image mean hides), or when either image holds a
+pixel that is not finite. Prints one line per scene, with a failing block if there is one, else
+the block with the largest |z|; exits 1 if any failed.
 
 With --time both sides render the scene as it stands at T seconds, frozen (reference::at_time:
 tracks, the per-frame script, physics and cloth in fixed steps, the rotating camera). Without it
@@ -37,24 +39,32 @@ GPU's --integrator; a scene file's integrator is overridden either way), and --r
 --integrator other than 0 both sides take a 1-pixel box filter unless --keep-filter. Default list:
 the scenes measured when the reference was written. --backend picks the GPU side's renderer (the
 CPU side never uses one); with it the GPU capture's name carries the backend, so both renderers can
-share one --out. --reuse-cpu takes a CPU capture already in --out instead of rendering it again
-(the CPU reference is deterministic, so the same switches give the same image), but only when its
-sidecar (<capture>.args.json, written after each CPU render) holds the same exe and the same
-switches: scene, size, filter, spp, integrator, time and every --set. Otherwise it renders again.
-A reused capture's dropped count is not shown.
+share one --out. A GPU run that the CPU traced instead (no ray tracing on the device), or that ran
+on another renderer than --backend, fails its scene before its image is read. Each GPU run's
+command and output go beside its capture as <capture>.log.
+
+--reuse-cpu takes a CPU capture already in --out instead of rendering it again (the CPU reference
+is deterministic), but only when its sidecar (<capture>.args.json, written after each CPU render)
+matches: the same exe and scene file (by hash), the same switches (size, filter, spp, integrator,
+time and every --set), the same CAUSTICA_* variables, and the capture itself unchanged since.
+Otherwise it renders again. A reused capture's dropped count is not shown. A changed mesh, texture
+or HDRI behind an unchanged scene file is not noticed.
 """
 import argparse
+import glob
+import hashlib
 import json
 import os
 import re
-import subprocess
 import sys
 
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import exr  # noqa: E402
+from caustica_run import Rejected, check, failure, run  # noqa: E402
 
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LUM = np.array([0.2126, 0.7152, 0.0722], np.float32)
 DEFAULT = ('preset:0,veach-mis,mirror-room,white-furnace,nighthawks,gem-display,aquarium,'
            'shape-material-matrix')
@@ -64,19 +74,35 @@ def scene_args(name):
     return ['--preset', name[7:]] if name.startswith('preset:') else ['--scene', name]
 
 
-def run(cmd):
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    return r.returncode, r.stdout + r.stderr
+def bad_pixel(name, image):
+    """Where the first pixel of `image` that is not finite is, in words; '' when all are."""
+    bad = ~np.isfinite(image).all(axis=-1)
+    if not bad.any():
+        return ''
+    y, x = np.argwhere(bad)[0]
+    return f'{name} image: {bad.sum()} pixel(s) not finite, the first at x {x}, y {y}: {image[y, x]}'
 
 
-def test(g, c, blocks, z_max, floor):
+def test(g, c, blocks, z_max, floor, names=('GPU', 'CPU')):
+    """Whether `g` agrees with the reference `c`: (ratio, z, block, why). `block` is (z, ratio,
+    (row, col)) of a failing block when there is one, else of the block with the largest |z|;
+    `why` says what failed and is '' for a pass."""
+    none = (float('nan'), float('nan'), None)
+    if g.shape != c.shape:
+        return *none[:2], none, f'image sizes differ: {names[0]} {g.shape}, {names[1]} {c.shape}'
+    # A NaN makes every comparison below false, which would read as a pass.
+    if why := bad_pixel(names[0], g) or bad_pixel(names[1], c):
+        return *none[:2], none, why
     gl, cl = g @ LUM, c @ LUM
     d = gl - cl
     mean = cl.mean()
     se = d.std() / np.sqrt(d.size)
     z = d.mean() / max(se, 1e-12)
     rel = d.mean() / max(mean, 1e-12)
-    worst = (0.0, 1.0, None)
+    # Finite pixels so bright that their squares overflow would read as z 0, a pass.
+    if not np.isfinite([se, z, rel]).all():
+        return 1 + rel, z, none, 'the statistics overflow (pixels too bright)'
+    largest, failing = (0.0, 1.0, None), []
     h, w = d.shape
     for by in range(blocks):
         for bx in range(blocks):
@@ -87,11 +113,52 @@ def test(g, c, blocks, z_max, floor):
                 continue
             bz = db.mean() / max(db.std() / np.sqrt(db.size), 1e-12)
             br = 1 + db.mean() / cb.mean()
-            if abs(bz) > abs(worst[0]):
-                worst = (bz, br, (by, bx))
-    bad = abs(z) > z_max and abs(rel) > floor
-    bad_block = abs(worst[0]) > z_max + 1 and abs(worst[1] - 1) > 10 * floor
-    return 1 + rel, z, worst, bad or bad_block
+            block = (bz, br, (by, bx))
+            if abs(bz) > abs(largest[0]):
+                largest = block
+            # Every block meets both thresholds, not only the one with the largest |z|: a tiny
+            # uniform offset has a huge z and would hide a block that is really off.
+            if abs(bz) > z_max + 1 and abs(br - 1) > 10 * floor:
+                failing.append(block)
+    why = []
+    if abs(z) > z_max and abs(rel) > floor:
+        why.append(f'mean off {rel:+.2%}')
+    if failing:
+        why.append(f'{len(failing)} block(s) off')
+    return 1 + rel, z, max(failing, key=lambda b: abs(b[0])) if failing else largest, ', '.join(why)
+
+
+def sha256(path):
+    with open(path, 'rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
+
+
+def scene_file(name):
+    """The scene file behind `name` (a path or a file name), None for a preset or a title."""
+    if os.path.isfile(name):
+        return name
+    found = glob.glob(os.path.join(ROOT, 'scenes', '*', glob.escape(name) + '.json'))
+    return found[0] if len(found) == 1 else None
+
+
+def made_from(exe_hash, name, args):
+    """What a CPU capture depends on, for its sidecar."""
+    scene = scene_file(name)
+    hashed = 'a preset' if name.startswith('preset:') else sha256(scene) if scene else None
+    return {'exe_sha256': exe_hash, 'scene_sha256': hashed, 'args': args,
+            'env': {k: v for k, v in sorted(os.environ.items()) if k.startswith('CAUSTICA_')}}
+
+
+def reusable(capture, made):
+    """Whether `capture` is the unchanged image of a CPU render made from exactly `made`. Never
+    for a scene whose file was not found (given by its title): an edit to it would go unnoticed."""
+    if made['scene_sha256'] is None:
+        return False
+    try:
+        with open(capture + '.args.json', encoding='utf-8') as f:
+            return json.load(f) == {**made, 'capture_sha256': sha256(capture)}
+    except (OSError, ValueError):
+        return False
 
 
 def main():
@@ -154,6 +221,7 @@ def main():
     gpu_extra = [f'--{a.backend}'] if a.backend else []
     for kv in a.gpu_set:
         gpu_extra += ['--set', kv]
+    exe_hash = sha256(a.exe)
     cpu_integrator = a.integrator if a.cpu_integrator == 'same' else int(a.cpu_integrator)
     if cpu_integrator != 0 and any(kv.replace(' ', '') in ('exact_glass=true', 'accurate=true') for kv in a.set + a.cpu_set + a.gpu_set):
         print('note: exact_glass is honoured by the CPU path tracer only; the CPU BDPT and photon mapping keep '
@@ -173,31 +241,20 @@ def main():
         frames_cpu = ['--spp', str(per)] if cpu_integrator == 2 else []
         cpu_args = [*scene_args(name), *size, *when, *frames_cpu, *cpu_extra,
                     '--set', f'integrator={cpu_integrator}', '--set', f'firefly={a.firefly}', '--reference', str(a.cpu_spp)]
-        # What the CPU capture was made from: the switches and the exe (a rebuilt exe can render
-        # differently). --reuse-cpu takes the capture only on an exact match.
-        stat = os.stat(a.exe)
-        made_from = {'exe': a.exe, 'exe_size': stat.st_size, 'exe_mtime': stat.st_mtime, 'args': cpu_args}
-        sidecar = cpu + '.args.json'
-        same = False
-        if a.reuse_cpu and os.path.exists(cpu) and os.path.exists(sidecar):
-            try:
-                with open(sidecar, encoding='utf-8') as f:
-                    same = json.load(f) == made_from
-            except (OSError, ValueError):
-                same = False
-        if same:
+        made = made_from(exe_hash, name, cpu_args)
+        if a.reuse_cpu and reusable(cpu, made):
             code, out = 0, ''
             print(f'{name:28} (reusing the CPU capture)', file=sys.stderr)
         else:
-            if os.path.exists(sidecar):
-                os.remove(sidecar)
+            # Gone first, so an interrupted render can't leave a record that vouches for it.
+            if os.path.exists(cpu + '.args.json'):
+                os.remove(cpu + '.args.json')
             code, out = run([a.exe, *cpu_args, '--capture', cpu])
             if code == 0:
-                with open(sidecar, 'w', encoding='utf-8') as f:
-                    json.dump(made_from, f)
+                with open(cpu + '.args.json', 'w', encoding='utf-8') as f:
+                    json.dump({**made, 'capture_sha256': sha256(cpu)}, f)
         if code != 0:
-            why = out.strip().splitlines()[-1] if out.strip() else f'exit {code}'
-            print(f'{name:28} SKIP  {why[:110]}')
+            print(f'{name:28} SKIP  {failure(out)[:200] if out.strip() else f"exit {code}"}')
             failed += a.strict
             continue
         # The path tracer's dropped NaN/Inf samples (audit B4), summed over the CPU render.
@@ -208,33 +265,46 @@ def main():
             # No dot: the export would take what follows it for an extension.
             folder = os.path.join(a.out, stem + '-frames')
             os.makedirs(folder, exist_ok=True)
-            code, out = run([a.exe, '--headless', *scene_args(name), *size, '--no-rr', '--raw',
-                             '--scale', '1', '--spp', str(per), '--set', f'firefly={a.firefly}',
-                             '--set', f'integrator={a.integrator}', *gpu_extra, '--turntable', folder,
-                             '--turntable-timeline', '--turntable-format', 'exr',
-                             '--turntable-spp', str(frames * per)])
+            cmd = [a.exe, '--headless', *scene_args(name), *size, '--no-rr', '--raw',
+                   '--scale', '1', '--spp', str(per), '--set', f'firefly={a.firefly}',
+                   '--set', f'integrator={a.integrator}', *gpu_extra, '--turntable', folder,
+                   '--turntable-timeline', '--turntable-format', 'exr',
+                   '--turntable-spp', str(frames * per)]
+            code, out = run(cmd)
             frame = os.path.join(folder, f'{a.blur_frame + 1:05}.exr')
             if code == 0 and os.path.exists(frame):
                 os.replace(frame, gpu)
             elif code == 0:
                 code, out = 1, 'no frame ' + frame
         else:
-            code, out = run([a.exe, '--headless', *scene_args(name), *size, '--no-rr', '--raw',
-                             '--scale', '1', '--spp', str(per), '--samples', str(frames * per),
-                             '--frames', str(frames), '--set', f'firefly={a.firefly}',
-                             '--set', f'integrator={a.integrator}', *gpu_extra, '--capture', gpu])
-        if code != 0:
-            print(f'{name:28} GPU FAILED  {out.strip()[-200:]}')
+            cmd = [a.exe, '--headless', *scene_args(name), *size, '--no-rr', '--raw',
+                   '--scale', '1', '--spp', str(per), '--samples', str(frames * per),
+                   '--frames', str(frames), '--set', f'firefly={a.firefly}',
+                   '--set', f'integrator={a.integrator}', *gpu_extra, '--capture', gpu]
+            code, out = run(cmd)
+        with open(gpu + '.log', 'w', encoding='utf-8') as f:
+            f.write(f'{cmd}\nexe sha256 {exe_hash}, exit {code}\n{out}')
+        try:
+            if code != 0:
+                raise Rejected(failure(out))
+            check(out, a.backend)
+        except Rejected as e:
+            print(f'{name:28} GPU FAILED  {str(e)[:300]}')
             failed += 1
             continue
         # The GPU's capture clamps each pixel's mean at 0 (post.hlsl `beauty`); a spectral mean
         # can be negative (hero wavelengths outside the gamut), so the CPU's is clamped the same
         # way to compare like with like. RGB means are never negative.
+        # Checked before the clamp, which would turn -inf into 0.
         c = exr.read(cpu)
-        c[..., :3] = np.maximum(c[..., :3], 0)
-        ratio, z, (bz, br, at), bad = test(exr.read(gpu), c, 8, a.z, a.floor)
-        failed += bad
-        print(f'{name:28} {ratio:8.4f} {z:7.2f}  {br:.4f} {bz:6.2f} {at}  {"FAIL" if bad else "ok"}{dropped}')
+        if why := bad_pixel('CPU', c):
+            print(f'{name:28} FAIL  {why}')
+            failed += 1
+            continue
+        c = np.maximum(c, 0)
+        ratio, z, (bz, br, at), why = test(exr.read(gpu), c, 8, a.z, a.floor)
+        failed += bool(why)
+        print(f'{name:28} {ratio:8.4f} {z:7.2f}  {br:.4f} {bz:6.2f} {at}  {"FAIL " + why if why else "ok"}{dropped}')
     sys.exit(1 if failed else 0)
 
 

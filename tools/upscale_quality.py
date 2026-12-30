@@ -13,11 +13,13 @@ then scores the linear HDR output against a 16,384-spp full-resolution reference
 
 Usage, from the repo root:  python tools/upscale_quality.py --exe target/validation/release/caustica.exe [--backend d3d12|vulkan]
 
-With --backend vulkan, FSR is skipped (it has no Vulkan path) and the default output folder is
-captures/upscale-vulkan, so each renderer keeps its own references.
+A case is scored only when RENDER_OK says its upscaler ran (`upscaler=`): one that can't run falls
+back to bicubic, or RR to the native denoiser, and is then reported as skipped, with or without
+--backend (FSR on Vulkan, which has no Vulkan path). With --backend vulkan the default output
+folder is captures/upscale-vulkan, so each renderer keeps its own references; a reference another
+renderer made is refused.
 """
 import argparse
-import subprocess
 import sys
 from pathlib import Path
 
@@ -25,26 +27,28 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import exr  # noqa: E402
+from caustica_run import FellBack, capture, same_renderer  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
+# name: (switches, the upscaler= RENDER_OK must report)
 CASES = {
-    "native 100% (no upscale)": ["--no-rr", "--scale", "1"],
-    "bilinear": ["--no-rr", "--set", 'upscaler="bilinear"'],
-    "bicubic": ["--no-rr", "--set", 'upscaler="bicubic"'],
-    "DLSS SR": ["--no-rr", "--set", 'upscaler="dlss"'],
-    "FSR": ["--no-rr", "--set", 'upscaler="fsr"'],
-    "XeSS": ["--no-rr", "--set", 'upscaler="xess"'],
-    "DLSS RR": ["--rr"],
+    "native 100% (no upscale)": (["--no-rr", "--scale", "1"], "none"),
+    "bilinear": (["--no-rr", "--set", 'upscaler="bilinear"'], "bilinear"),
+    "bicubic": (["--no-rr", "--set", 'upscaler="bicubic"'], "bicubic"),
+    "DLSS SR": (["--no-rr", "--set", 'upscaler="dlss"'], "dlss"),
+    "FSR": (["--no-rr", "--set", 'upscaler="fsr"'], "fsr"),
+    "XeSS": (["--no-rr", "--set", 'upscaler="xess"'], "xess"),
+    "DLSS RR": (["--rr"], "rr"),
 }
 
 
-BACKEND = []  # ["--d3d12"] or ["--vulkan"] from --backend
+BACKEND = None  # --backend
 
 
-def render(exe, out, extra):
-    command = [str(exe), *BACKEND, "--preset", "0", "--headless", "--width", "1280", "--height", "720", "--scale", "0.5", *extra,
-               "--set", "auto_exposure=false", "--set", "eyes=false", "--capture", str(out)]
-    subprocess.run(command, cwd=ROOT, check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+def render(exe, out, extra, upscaler):
+    command = [exe, *([f"--{BACKEND}"] if BACKEND else []), "--preset", "0", "--headless", "--width", "1280", "--height", "720",
+               "--scale", "0.5", *extra, "--set", "auto_exposure=false", "--set", "eyes=false"]
+    return capture(command, out, BACKEND, ROOT, upscaler)
 
 
 def compressed(a):
@@ -62,6 +66,7 @@ def gradient_energy(x):
 
 
 def main():
+    global BACKEND
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--exe", type=Path, default=ROOT / "target/release/caustica.exe")
     parser.add_argument("--out", type=Path, default=ROOT / "captures/upscale")
@@ -69,33 +74,36 @@ def main():
     args = parser.parse_args()
     out = args.out.resolve()
     if args.backend:
-        BACKEND[:] = [f"--{args.backend}"]
+        BACKEND = args.backend
         if args.out == parser.get_default("out"):
             out = out.with_name(f"{out.name}-{args.backend}")
     out.mkdir(parents=True, exist_ok=True)
     exe = args.exe.resolve()
-    references = {}
+    references, ref_paths = {}, []
     for name, yaw in [("still", "0"), ("orbit", "14.75")]:
         path = out / f"ref_{name}.exr"
         if not path.exists():
-            subprocess.run([str(exe), *BACKEND, "--preset", "0", "--headless", "--width", "1280", "--height", "720", "--scale", "1", "--no-rr", "--raw",
-                            "--frames", "1024", "--spp", "16", "--samples", "16384", "--set", "sobol=false", "--set", f"yaw={yaw}",
-                            "--capture", str(path)], cwd=ROOT, check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            render(exe, path, ["--scale", "1", "--no-rr", "--raw", "--frames", "1024", "--spp", "16", "--samples", "16384",
+                               "--set", "sobol=false", "--set", f"yaw={yaw}"], "none")
+        ref_paths.append(path)
         reference = exr.read(path)
         rim = reference @ np.array([0.2126, 0.7152, 0.0722], np.float32) > 2
         for _ in range(4):
             rim = rim | np.roll(rim, 1, 0) | np.roll(rim, -1, 0) | np.roll(rim, 1, 1) | np.roll(rim, -1, 1)
         references[name] = (compressed(reference), ~rim)
     print(f"{'':26} {'still: RMSE / no light rim / blurred / sharpness':50} orbit: same")
-    for case, extra in CASES.items():
-        if case == "FSR" and args.backend == "vulkan":
-            print(f"{case:26} skipped: no FSR on Vulkan")
-            continue
+    for case, (extra, upscaler) in CASES.items():
         line = f"{case:26}"
         for name, motion in [("still", ["--frames", "160"]), ("orbit", ["--frames", "124", "--orbit-test", "--spp", "2"])]:
             slug = case.split(" ")[0].lower() + ("_rr" if case == "DLSS RR" else "")
             path = out / f"{name}_{slug}.exr"
-            render(exe, path, [*extra, *motion])
+            try:
+                fields = render(exe, path, [*extra, *motion], upscaler)
+            except FellBack as e:
+                line = f"{case:26} skipped: {e}"
+                break
+            while ref_paths:  # once, on the first run
+                same_renderer(ref_paths.pop(), fields)
             r, keep = references[name]
             c = compressed(exr.read(path))
             e = c - r

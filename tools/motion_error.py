@@ -11,13 +11,13 @@ raw samples, spatial filter only, and filter + temporal history. Each is scored 
 
 Usage, from native/:
     python tools/motion_error.py --exe target/validation/debug/caustica.exe --tag mytest [--tag older]
-The reference is rendered once and reused. Light-region crops go to <out>/crop_<tags>.png.
+The reference is rendered once and reused, only with runs of the renderer that made it; a run the
+CPU traced, or another renderer than --backend, stops the tool. Light-region crops go to <out>/crop_<tags>.png.
 
 --static 4,16,64,256 instead scores a still camera (yaw 0) at those sample counts, raw against
 denoised, to check that the filter converges to the reference instead of adding bias.
 """
 import argparse
-import subprocess
 import sys
 from pathlib import Path
 
@@ -26,17 +26,18 @@ from PIL import Image, ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import exr  # noqa: E402
+from caustica_run import capture, same_renderer  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIGS = {"raw": ["--raw"], "filter": ["--set", "temporal=false"], "temporal": []}
 BAND = (slice(60, 140), slice(250, 550))  # ceiling around the light at 800x600
-BACKEND = []  # ["--d3d12"] or ["--vulkan"] from --backend
+BACKEND = None  # --backend
 
 
 def render(exe, out, extra):
-    command = [str(exe), *BACKEND, "--headless", "--width", "800", "--height", "600", "--no-rr", *extra,
-               "--set", "auto_exposure=false", "--set", "eyes=false", "--capture", str(out)]
-    subprocess.run(command, cwd=ROOT, check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    command = [exe, *([f"--{BACKEND}"] if BACKEND else []), "--headless", "--width", "800", "--height", "600", "--no-rr", *extra,
+               "--set", "auto_exposure=false", "--set", "eyes=false"]
+    return capture(command, out, BACKEND, ROOT)
 
 
 def compressed(a):
@@ -63,13 +64,15 @@ def still(exe, out, tag, counts):
         line = f"{tag:12} {spp:5} spp"
         for config, extra in [("raw", ["--raw"]), ("denoised", [])]:
             path = out / f"{tag}_still{spp}_{config}.exr"
-            render(exe, path, ["--frames", str(max(1, spp // 4)), "--spp", str(min(spp, 4)), *extra])
+            fields = render(exe, path, ["--frames", str(max(1, spp // 4)), "--spp", str(min(spp, 4)), *extra])
+            same_renderer(reference, fields)
             rmse, blurred = score(exr.read(path), r)
             line += f"  {config} {rmse:6.2f} / {blurred:5.2f}"
         print(line)
 
 
 def main():
+    global BACKEND
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--exe", type=Path, default=ROOT / "target/release/caustica.exe")
     parser.add_argument("--out", type=Path, default=ROOT / "captures/motion")
@@ -80,7 +83,7 @@ def main():
     args = parser.parse_args()
     out = args.out.resolve()
     if args.backend:
-        BACKEND[:] = [f"--{args.backend}"]
+        BACKEND = args.backend
         # Its own folder, so the cached references are that renderer's.
         if args.out == parser.get_default("out"):
             out = out.with_name(f"{out.name}-{args.backend}")
@@ -93,8 +96,9 @@ def main():
         render(args.exe.resolve(), reference, ["--frames", "1024", "--raw", "--spp", "16", "--samples", "16384",
                                                "--set", "sobol=false", "--set", "yaw=14.75"])
     for config, extra in CONFIGS.items():
-        render(args.exe.resolve(), out / f"{args.tag[0]}_{config}.exr",
-               ["--frames", "124", "--orbit-test", "--spp", "2", *extra])
+        fields = render(args.exe.resolve(), out / f"{args.tag[0]}_{config}.exr",
+                        ["--frames", "124", "--orbit-test", "--spp", "2", *extra])
+    same_renderer(reference, fields)
     ref = exr.read(reference)
     r = compressed(ref)
     crops = [("reference", ref)]
@@ -103,6 +107,8 @@ def main():
             path = out / f"{tag}_{config}.exr"
             if not path.exists():
                 continue
+            if tag != args.tag[0]:
+                same_renderer(path, fields)
             image = exr.read(path)
             e = compressed(image) - r
             b = blur(e)
