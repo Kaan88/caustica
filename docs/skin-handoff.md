@@ -65,12 +65,11 @@ If a property turns out to be impossible or too slow in egui, say so to the owne
 
 ## Project rules that apply (details in `CLAUDE.md`)
 
-- UI code stays in the main session; long runs (full `cargo test`, `--self-test`, release builds, snapshots) go to the `verifier` agent in one batch; every finished change gets the `reviewer` agent before a commit.
 - Build checks into `target/validation`, never `target/release`; never kill the running app.
-- Capture the UI with `--headless --capture-ui --ui-tab <name> --capture out.png` (switches near `src/main.rs:687`); check D3D12 and `--vulkan`.
+- Capture the UI with `--headless --capture-ui --ui-tab <render|look|lights|object|material|export> --capture out.png` (switches in `App::new` in `src/main.rs`); check D3D12 and `--vulkan`.
 - Each finished roadmap item gets a release build and a snapshot in `builds/`. Commit and push only when the owner asks. Ask before removing any feature, file or doc.
 - UI text keeps technical names (DLSS, RR, DLAA); no relabelling.
-- Notes for the finished skin go in `docs/engine-notes.md`; open items in `docs/roadmap.md`.
+- Notes for a finished feature go in `docs/notes/` with an index line in `docs/engine-notes.md`; open items in `docs/roadmap.md`.
 
 ## Still open from layout B (not part of the skin)
 

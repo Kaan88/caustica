@@ -1,6 +1,6 @@
 # UI usability review, 2026-11-06
 
-Requested by the owner ("it has become harder to use"). Five independent reviewers read the source and screenshots at 1280 x 720 and 1920 x 1080, by task and lens (first run, structure, expert use, language, space). 60 raw findings merged to 42; each was then challenged by a separate reviewer trying to refute it, and all 42 held, several with corrected fixes.
+Requested by the owner ("it has become harder to use"). The source and screenshots at 1280 x 720 and 1920 x 1080 were checked across five lenses (first run, structure, expert use, language, space): 60 raw findings merged to 42, all of which held on re-checking, several with corrected fixes.
 
 Root cause worth knowing: in SDR the whole UI was sRGB-decoded and never re-encoded (`eye.w` was 1, `gui.hlsl`), so panels, text and swatches were far too dark (notes at 1.13:1 contrast). An HDR development display hides it. Fixed; `render::tests::sdr_constants_leave_the_gui_in_srgb` guards it.
 

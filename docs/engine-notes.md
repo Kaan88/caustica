@@ -1,6 +1,6 @@
 # Caustica engine notes
 
-Per-feature design notes, moved out of CLAUDE.md on 2026-10-31 so sessions and subagents don't load them every time. Read the section for the area you are changing before you change it (grep the `## ` headings). Add each new feature's section here, not to CLAUDE.md.
+Per-feature design notes, moved out of CLAUDE.md on 2026-10-31 so sessions don't load them every time. Read the section for the area you are changing before you change it (grep the `## ` headings). Write each new feature's notes in a new file in `docs/notes/` and add one index line here.
 
 Since 2026-11-15 this file is an index: each section is its own file in `docs/notes/`, the text unchanged. Citations such as `engine-notes "Heading text"` mean the entry of that name below. Add a new feature's section as a new file in `docs/notes/` starting with its `## ` heading, plus one index line here.
 

@@ -4,24 +4,25 @@ Moved out of `CLAUDE.md` on 2026-11-02 (unchanged text). Paths are relative to t
 
 ## What it is
 
-- Caustica: a Windows-only path tracer that began as a Cornell box renderer.
+- Caustica: a path tracer for Windows (D3D12 and Vulkan) and Linux (Vulkan), plus an independent CPU reference renderer (`src/reference/`), that began as a Cornell box renderer.
 - Stack:
-  - Rust 2024 for the app; HLSL compute shaders compiled by DXC at build time and embedded as DXIL.
-  - Direct3D 12 with DXR 1.1 inline `RayQuery`. There are no RT pipeline state objects or shader tables.
-  - An egui 0.37 overlay drawn straight into the swapchain.
-  - A small C++ bridge (`bridge/ngx.cpp`) to NVIDIA NGX for DLSS Ray Reconstruction.
-- Vendor SDKs, each pinned and sparse-cloned by `tools/setup.ps1` (function `Get-Sdk`) into `vendor/` (gitignored):
-  - `vendor/dlss`: NVIDIA DLSS 310.9.16, commit `9981c63…`.
-  - `vendor/fsr`: AMD FSR SDK 2.3.0, commit `60f4ea8…`. FidelityFX API headers plus signed `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_upscaler_dx12.dll`.
-  - `vendor/xess`: Intel XeSS SDK 3.0.2, commit `8fe81bd…`. Headers plus `libxess.dll`.
-  - `vendor/oidn`: Intel Open Image Denoise 2.5.1 (Apache-2.0), CPU device only, from the GitHub release (`Get-Oidn` in setup.ps1, `get_oidn` in setup.sh, SHA-256 pinned in both). `windows/` (bin: `OpenImageDenoise.dll`, `_core.dll` 50 MB, `_device_cpu.dll`, `tbb12.dll`; lib: import libs; include), `linux/` (lib: the `.so` set and `libtbb`; include) and `doc/` (licence texts). CUDA/HIP/SYCL devices and tbbbind are left out. ~104 MB on disk; `vendor` is shared by the worktrees.
+  - Rust 2024 for the app; HLSL shaders compiled by DXC at build time and embedded as DXIL (Windows) and SPIR-V (Windows and Linux).
+  - Direct3D 12 with DXR 1.1 inline `RayQuery` (plus 9 optional SM 6.9 `lib_6_9` SER raygen state objects with 1-record shader tables via Agility SDK 1.620.1) and Vulkan 1.3 with `VK_KHR_acceleration_structure` and `VK_KHR_ray_query` (plus `VK_EXT_opacity_micromap`).
+  - An egui 0.37 overlay with the custom painted Instrument skin (`src/ui/skin.rs`) drawn straight into the swapchain.
+  - Small C++ bridges (`bridge/{ngx,fsr,xess,vk}.cpp`) to NVIDIA NGX (DLSS RR and SR on D3D12 and Vulkan), AMD FSR (D3D12) and Intel XeSS (D3D12 and Windows Vulkan), plus runtime-loaded Intel OIDN (`src/oidn.rs`).
+- Vendor SDKs and tools, fetched by `tools/setup.ps1` (Windows) and `tools/setup.sh` (Linux) into `vendor/` (gitignored, shared by worktrees):
+  - `vendor/dlss`: NVIDIA DLSS 310.9.16, commit `9981c63…` (`Get-Sdk` / `get_sdk`).
+  - `vendor/fsr`: AMD FSR SDK 2.3.0, commit `60f4ea8…` (`Get-Sdk`). FidelityFX API headers plus signed `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_upscaler_dx12.dll`.
+  - `vendor/xess`: Intel XeSS SDK 3.0.2, commit `8fe81bd…` (`Get-Sdk` / `get_sdk`). Headers plus `libxess.dll`.
+  - `vendor/vulkan-headers`: Khronos Vulkan-Headers 1.4.367, commit `9fbc2a7…` (`Get-Sdk` / `get_sdk`, Apache-2.0).
+  - `vendor/agility`: Microsoft D3D12 Agility SDK 1.620.1 (`Get-Agility`, NuGet archive SHA-256 pinned; matches `D3D12SDKVersion = 620` in `src/main.rs`).
+  - `vendor/dxc-spirv` (Windows `Get-DxcSpirv`) / `vendor/dxc-linux` (Linux `get_dxc`): Microsoft DXC `v1.9.2609` release (SHA-256 pinned) used by `build.rs` for SPIR-V compilation.
+  - `vendor/oidn`: Intel Open Image Denoise 2.5.1 (Apache-2.0), CPU device only, from the GitHub release (`Get-Oidn` in setup.ps1, `get_oidn` in setup.sh, SHA-256 pinned in both). `windows/` (bin: `OpenImageDenoise.dll`, `_core.dll` 50 MB, `_device_cpu.dll`, `tbb12.dll`; lib: import libs; include), `linux/` (lib: the `.so` set and `libtbb`; include) and `doc/` (licence texts). CUDA/HIP/SYCL devices and tbbbind are left out. ~104 MB on disk.
+  - `vendor/ffmpeg`: gyan.dev FFmpeg 9.0.2 essentials build (`Get-Ffmpeg` on Windows, SHA-256 pinned, GPL-3.0 separate executable) for `ffmpeg.exe` video export.
   - The FSR and XeSS licenses allow binary redistribution only, with no modification or reverse engineering.
-- Startup defaults: RR on, RR2/F preset, DLAA (scale 1), 4 spp per frame, 6 bounces, sample cap 4096, ACES tonemap, Blackman-Harris 1.5 px pixel filter (native path), 16× texture anisotropy.
-- **Public since 2026-11-06:** the code is MIT; what ships keeps its own terms (`THIRD-PARTY-NOTICES.md`, ground rules in `docs/roadmap.md`).
-  - Near term: DLSS presets, native HDR, UI phase 1, Blender-style gizmos and scene files (42 scenes) are done (2026-10-30); next are the quick wins (hot reload, debug views, depth of field, portals).
-  - Medium term: the core engine track (generators → mesh import → HDRI → instancing → textures → UI), then feature tracks 7–20 (lights, animation, volumes, SDFs, path visualizer, integrators, physics, SER).
-  - Future: Vulkan, software fallback / CPU reference, spectral, curved space, frame generation, neural radiance cache, splats, VR.
-- **Git:** the repo root is the local folder `cornell/` (it kept the old name), with a private GitHub remote, `Kaan88/caustica`. `main` is the verified state. Commit and push only when the user asks.
+- Startup defaults (`Settings::default()`): RR on (`Denoiser::Rr`), RR2/F preset, DLAA (scale 1), 4 spp per frame, 6 bounces, sample cap 4096, auto exposure on (centre-weighted meter, 0 EV bias) with the Eyes look on, ACES tonemap, Blackman-Harris 1.5 px pixel filter (native path), 16× texture anisotropy.
+- **Public since 2026-11-06:** the code is MIT; what ships keeps its own terms (`THIRD-PARTY-NOTICES.md`, plan in `docs/roadmap.md`).
+- **Git:** the repo root is the local folder `cornell/` (it kept the old name), with a public GitHub remote, `Kaan88/caustica`. `main` is the verified state. Commit and push only when the user asks.
 
 ### Machine (2026-10-29)
 

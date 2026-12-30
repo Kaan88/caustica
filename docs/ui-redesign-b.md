@@ -2,7 +2,7 @@
 
 Owner's choice, 2026-11-10. Mockups: the design canvas at https://claude.ai/artifact/9qAa5yvJStbGphdetrRNL5 (private to the owner). The "Option B in detail" row holds B-TopBar, B-Scenes, B-Assets, B-Render, B-Look, B-Lights, B-Export and B-Timeline.
 
-**Status:** built 2026-11-12 (engine-notes "UI layout B"); the open tails are in the roadmap.
+**Status:** built 2026-11-12 (engine-notes "UI layout B"); the open tails are in the roadmap. Note: export Pause (§5) and browser Collections / sidecar tags (§7) were cut before build (2026-11-10 review), and Audio, Phone remote, Laser puzzle and achievements were removed on 2026-11-15 (Plan step 3).
 
 **Order:** do the egui upgrade first (`docs/archive/egui-upgrade-plan.md`, 0.31 → 0.37), then this. B uses 0.32+ features: menus that close on click, Atoms for icon-plus-text buttons, `Panel`, and `content_rect`.
 

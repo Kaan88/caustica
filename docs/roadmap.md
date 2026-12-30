@@ -123,7 +123,7 @@ Details are in engine-notes under the section named in quotes.
 
 ## Now
 
-Order and staffing of the big features: `docs/plan-big-features.md` (2026-11-10).
+Wave order and dependencies of the big features: `docs/plan-big-features.md` (2026-11-10).
 
 Ordered. Each step ends with verify, review, snapshot, then a commit when the owner asks.
 
@@ -283,7 +283,12 @@ Verdicts: [keep] = correctness bug, owner request or report, blocks Vulkan or a 
 - [drop] Forest drag cost in `rebuild_scene`, a light edit rebuilding the static BLAS, simple scenes up to 7% slower from two-level traversal: small; any fix must not change the image.
 - [drop] Second frame in flight: measured, a few percent at most.
 
-### Realtime preset (B2, 2026-11-10)
+### Found by the docs audit (2026-12-30)
+Read from the code, not reproduced by a run yet:
+- [open] `--capture name.jpg` should fail on both renderers: `capture` hands RGBA8 to `image::save_buffer`, and the JPEG encoder takes no alpha. Route it through `video::encode_still`, as Save image does.
+- [open] Vulkan's `read_layers` leaves the light path expression layers out of `.layers.exr`; D3D12's appends them. Belongs to the phase 1 exports row.
+- [open] The Render tab hides *Spectral* under BDPT, and its tooltip and the `Settings::spectral` comment say BDPT stays RGB, but `bdpt_spectral` runs on both renderers whenever `spectral` is on.
+- [open] Docs that open branches were changing at the time still need the audit's corrections: the finished items under "Accuracy mode", "Spectral rendering, part 2" and "Realtime preset" here; `testing.md` (build.rs entry count and copied files, `glass_btdf` is no longer a pending truth hook, `check_windows.sh clippy`); the heading level of `d3d12-phase-out.md` and its opacity micromap guess; a tab character in `windows-handoff.md` (`scenes\thumbnails`).
 
 ### Platform, CI and release
 - [done 2026-11-29] **v0.13.1:** the Scenes window and scene picker fix (per-frame file system calls, 49 ms a frame), build.rs `profile_dir` for Cargo 1.100's deeper `OUT_DIR` (the runtime DLLs had landed in `build/`), clippy 1.100 loops, CI on Rust 1.100.0. `tools/verify.ps1 -Release` passed (self-test 478 frames, RR, DLAA, the oracle).

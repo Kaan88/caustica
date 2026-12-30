@@ -1,4 +1,4 @@
-## UI (phase 1 of docs/ui-plan.md, roadmap item 3, 2026-10-30)
+## UI (phase 1 of docs/archive/ui-plan.md, roadmap item 3, 2026-10-30)
 
 - Layout: `TopBottomPanel` top bar and status bar, `SidePanel::right` (370 pt default, 320–560). Panel fill is 250/255 alpha over the render, which still fills the window (lens shift is phase 3).
 - **Fixed slider width (130 pt)** inside `row`. Sizing sliders from `available_width` made the panel grow to its maximum on some tabs.

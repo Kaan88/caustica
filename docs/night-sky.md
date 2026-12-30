@@ -1,5 +1,7 @@
 # Night sky redesign (plan, 2026-11-10)
 
+**Status:** Steps N1–N7 (catalogue stars, Milky Way map, airglow and light pollution, auto exposure with EV bias, the Eyes scotopic look, presets *Naked eye* and *Night camera*, pre-exposure for RR and upscalers, and CPU parity) are built: see `docs/engine-notes.md` ("Night sky: …", "Exposure …", "Pre-exposure …"). Note two small differences as built: star size is a render-side angular radius (`stars::chord`, `Settings::star_size`), and manual exposure uses EV rather than separate ISO / shutter / f-number fields. Volumetric clouds remain open (`docs/roadmap.md`).
+
 Owner's decisions (2026-11-10, from mockups A naked eye, B camera 20 s, C half moon):
 - A realistic starry night, with **accurate constellations** for the date, time and place, from a real star catalogue.
 - A **real Milky Way map**.

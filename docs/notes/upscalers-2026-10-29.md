@@ -38,5 +38,5 @@
   - Checked: at 50% (Performance), M renders identical to Default (NVIDIA picks M there), while J/K/L differ, so the hint reaches NGX.
   - SDK 310.9.16 has no RR presets beyond D/E/F.
 - **egui scissor:** `draw_gui` skips meshes whose clipped scissor is empty. Off-screen windows after a self-test resize produced D3D12 warnings that failed the self-test, on `main` too.
-- **Sliders:** all go through `crate::slider` (`SliderClamping::Edits`; since 2026-10-30 a `Slider` wrapper with double-click reset, see "Owner requests (item 6)"). egui's default clamps the stored value whenever a slider is drawn, which silently rewrote valid loaded values (found by the UI-plan agent). Self-test frames 178–179 guard this.
+- **Sliders:** all go through `crate::slider` (`SliderClamping::Edits`; since 2026-10-30 a `Slider` wrapper with double-click reset, see "Owner requests (item 6)"). egui's default clamps the stored value whenever a slider is drawn, which silently rewrote valid loaded values (found during the UI plan). Self-test frames 178–179 guard this.
 

@@ -1,6 +1,6 @@
 # egui 0.31 → 0.37 upgrade plan (2026-11-10)
 
-Researched by a workflow (changelogs of egui, epaint, egui-winit 0.32–0.37, an impact map on this tree, a completeness check). For the main session to run, after the exposure and accuracy lanes merge and before any UI redesign (mockups: the "Caustica UI redesign mockups" canvas).
+Researched from the changelogs of egui, epaint and egui-winit 0.32–0.37, an impact map on this tree, and a completeness check. Runs after the exposure and accuracy lanes merge and before any UI redesign (mockups: the "Caustica UI redesign mockups" canvas).
 
 ## Verdict: worth it, in three steps
 
@@ -23,9 +23,9 @@ Cost:
 - About 3 focused days for the port: 1.5–2 days of code, then about 1 day checking both backends in SDR, scRGB HDR and HDR10 and re-baselining the UI captures.
 - Adopting the new layout tools is part of the redesign, not of this port.
 
-## Steps (one commit each, reviewer before each, screenshots at 1280 / 1920 / 2560)
+## Steps (one commit each, screenshots at 1280 / 1920 / 2560)
 
-### 1. 0.31 → 0.33: the renderer-facing step (opus-low for the renderer part, sonnet for the rest)
+### 1. 0.31 → 0.33: the renderer-facing step
 
 **Font atlas (renderer).** 0.32 made the atlas a colour image (#7298). Delete the `ImageData::Font(i) => i.srgba_pixels(None)` arms in `src/gpu/frame.rs:611-612` (D3D12) and `src/vulkan/gui.rs:192-193` (Vulkan), and keep `Color(i) => i.pixels`.
 - The old path applied gamma-based coverage-to-alpha, so glyph edge weight changes.
@@ -43,14 +43,14 @@ Cost:
 - `ui.disable()` now dims (`video_ui.rs:147,160`).
 - `screen_rect` is deprecated in favour of `content_rect` (`overlay.rs:79,105`, `windows.rs:557`).
 
-### 2. 0.33 → 0.34: the API move while the old names still warn (sonnet)
+### 2. 0.33 → 0.34: the API move while the old names still warn
 - `Context::run` → `run_ui`, with panels drawn via `show_inside(ui)`. Sites: `main.rs:1215,3719,3752`, `ui.rs:2319,2731`, `scene_tab.rs:838`.
 - `SidePanel` / `TopBottomPanel` → `Panel::top/bottom/right(id)`. Sites: `chrome.rs:84,533,704`, `timeline_ui.rs:80`, and the capture paths' `CentralPanel::show`.
 - `ctx.style()` → `global_style` (`ui.rs:1138`). Also check `set_style` (`ui.rs:1160`) and `style_mut` (`ui.rs:2772`).
 - `Context::available_rect` is deprecated: the 4 `constrain_to(ctx.available_rect())` sites in `chrome.rs:514,667`, `ui.rs:1920` and `overlay.rs:247`.
 - The text backend changes here. Re-baseline the UI captures and the self-test UI frames in this step, and recheck where the top bar wraps, since text widths shift.
 
-### 3. 0.34 → 0.37: removals (sonnet)
+### 3. 0.34 → 0.37: removals
 - 0.35 removes every deprecated item. Panel methods are renamed (#8192), `impl Into<f32>` arguments are gone, and `AlphaFromCoverage` is renamed to `FontColorTransferFunction`.
 - 0.36 moves `Modifiers` out of `RawInput` into an event. Drop the field from the headless builders (`main.rs:3711`, `ui.rs:2330,2420,2744`, `scene_tab.rs:848`). The live path goes through egui-winit.
 - 0.36 also fixes `TexturesDelta` being dropped (#8356). Make sure the set/free order and partial updates still match in both uploaders, and that a resized atlas recreates the D3D12 texture.

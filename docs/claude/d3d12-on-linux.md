@@ -22,7 +22,7 @@ Both checks exist and work. How to run them: `testing.md` "Windows-side checks o
   (`src/platform.rs:91`) gated to `target_os = "linux"` like its only user. The rest were test-only or dead: `SHUTTER_MOMENTS` and both `render`s re-exported or defined under `cfg(test)`, `avatar::Part::corners` under `cfg(test)`, the never-read BDPT `Vertex::light` removed, and `stars` `total` allowed as dead outside tests. `src/reference/tests.rs:1246` `samples_reach` only warns in a test build, which this check does not run.
 - The C++ bridges, linking and `cargo test` remain Windows-only, as expected.
 
-The sections below are the pre-implementation feasibility study, kept as written.
+The sections below are the pre-implementation feasibility study, kept as written (`tools/check_dxil.sh` below was built as `tools/check_dxil.py`, and Windows Agility SDK moved to 1.620.1).
 
 Question: can the D3D12 half of Caustica be checked on this Linux machine without Windows? Nothing was
 downloaded or installed and no source changed. Measured here: the DXC sweep (section 2) and a cargo metadata

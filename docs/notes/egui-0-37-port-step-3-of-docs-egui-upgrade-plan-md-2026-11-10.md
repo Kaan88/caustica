@@ -1,4 +1,4 @@
-## egui 0.37 port (step 3 of docs/egui-upgrade-plan.md, 2026-11-10)
+## egui 0.37 port (step 3 of docs/archive/egui-upgrade-plan.md, 2026-11-10)
 
 egui, egui-winit and the epaint family 0.34.3 -> 0.37.0.
 - **Features:** `egui = { features = ["default_fonts", "monochrome_emoji_fonts"] }`. `default_fonts` is no longer default (no fonts = every glyph a box); the emoji fonts moved behind `monochrome_emoji_fonts`, and without them the arrows, play, pause and record glyphs (U+25B6, 25C0, 23F8, 23FA) were missing. Same bundled fonts as before, so the licence list is unchanged.
