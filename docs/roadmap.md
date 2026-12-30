@@ -288,7 +288,7 @@ Verdicts: [keep] = correctness bug, owner request or report, blocks Vulkan or a 
 
 ### Found by the docs audit (2026-12-30)
 Read from the code, not reproduced by a run yet:
-- Done 2026-12-30, not run yet: `--turntable` on the GPU orbited with the default camera pitch and distance instead of the scene's.
+- Done 2026-12-30: `--turntable` on the GPU orbited with the default camera pitch and distance instead of the scene's.
 - [open] `--capture name.jpg` should fail on both renderers: `capture` hands RGBA8 to `image::save_buffer`, and the JPEG encoder takes no alpha. Route it through `video::encode_still`, as Save image does.
 - [open] Vulkan's `read_layers` leaves the light path expression layers out of `.layers.exr`; D3D12's appends them. Belongs to the phase 1 exports row.
 - [open] The Render tab hides *Spectral* under BDPT, and its tooltip and the `Settings::spectral` comment say BDPT stays RGB, but `bdpt_spectral` runs on both renderers whenever `spectral` is on.
