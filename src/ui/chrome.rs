@@ -1,4 +1,4 @@
-//! The chrome of layout B (docs/ui-redesign-b.md): the one-row top bar with its Menu and pinned
+//! The chrome of layout B (engine-notes "UI layout B"): the one-row top bar with its Menu and pinned
 //! buttons, the tool rail, the right column (outliner over the property tabs), the status bar
 //! and the toasts.
 use super::icons::{self, Icon};

@@ -1,5 +1,5 @@
 ## UI layout B: tool rail and inspector (2026-11-12)
-Spec `docs/ui-redesign-b.md`; mockups are the "Option B in detail" boards of the design canvas linked there (read as files: `project/B-*.dc.html`). It is built; the open tails are in the roadmap ("UI and editor").
+The spec (`docs/ui-redesign-b.md`) was deleted once built, 2026-12-30; git history has it. Mockups are the "Option B in detail" boards of the design canvas https://claude.ai/artifact/9qAa5yvJStbGphdetrRNL5 (private to the owner; read as files: `project/B-*.dc.html`). It is built; the open tails are in the roadmap ("UI and editor").
 
 - **Frame order** (`App::draw_ui`): top bar, status bar, tool rail (left), right column, then the timeline, so the timeline runs under the viewport only and the column keeps its height.
 - **Top bar** (`chrome.rs` `top_bar`): one row that never wraps. Menu, scene combo with ‹ ›, pinned windows, the playback block (pause, restart, spp) centred in the spare room, pinned commands and live controls, `+`, then Quality, View and GPU / CPU laid out from the right edge. `top_middle` measures the pins: the rightmost ones lose their label first (only pins that have an icon), then move into a `»` menu.

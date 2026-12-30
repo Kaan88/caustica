@@ -177,7 +177,7 @@ Self-update refuses an update whose `SHA256SUMS` lacks its file.
 ## Next work after Windows
 `docs/plan-big-features.md` holds the plan:
 - "Backlog from the plan review", in batches of at most 3 non-overlapping lanes
-- redesign B (`docs/ui-redesign-b.md`), including where the new controls go
+- redesign B (engine-notes "UI layout B"), including where the new controls go
 - the hash-grid cache with the Realtime preset
 
 `docs/archive/ui-review.md` has one row partly open: R does different things depending on whether something is selected.
