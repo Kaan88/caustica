@@ -1,19 +1,19 @@
-# D3D12 phase-out (2026-11-17)
+## D3D12 phase-out (2026-11-17)
 
 Plan and gates: `docs/roadmap.md` "D3D12 phase-out". This note keeps what was built and measured for it.
 
-## Phase 0: making the comparison possible
+### Phase 0: making the comparison possible
 
-- **Backend switches on the tools.** `--backend d3d12|vulkan` on `oracle.py` (GPU side only; the CPU side has no renderer), `perf_history.py`, `rr_stability.py`, `motion_error.py` and `upscale_quality.py`; `-Backend` on `verify.ps1` and `perf_baseline.ps1`. Each adds `--d3d12` or `--vulkan` to every launch of the exe, the cached reference renders included. Without one, a tool runs the exe's own choice (headless runs and the self-test ignore Menu → Renderer, so that is D3D12 on Windows and Vulkan on Linux). Tools that cache references in their output folder (`motion_error`, `upscale_quality`, `rr_stability`) get a `-<backend>` suffix on the default folder, so one renderer never scores against the other's reference. `perf_history.py` tags the commit column `<hash>@<backend>` from the renderer RENDER_OK reports (so an untagged Linux run and an untagged Windows run never share a series), which keeps the CSV schema and plots the two as separate points. `upscale_quality.py` skips FSR on Vulkan (no Vulkan path; owner, 2026-11-10).
-- **`backend=` on `RENDER_OK`** (`Renderer::is_vulkan`). A run that asked for Vulkan and fell back would otherwise look like a pass; `backend_compare.py` fails such a run.
+- **Backend switches on the tools.** `--backend d3d12|vulkan` on `oracle.py` (GPU side only; the CPU side has no renderer), `perf_history.py`, `rr_stability.py`, `motion_error.py` and `upscale_quality.py`; `-Backend` on `verify.ps1` and `perf_baseline.ps1`. Each adds `--d3d12` or `--vulkan` to every launch of the exe, the cached reference renders included. Without one, a tool runs the exe's own choice (headless runs and the self-test ignore Menu → Renderer, so that is D3D12 on Windows and Vulkan on Linux). Tools that cache references in their output folder (`motion_error`, `upscale_quality`, `rr_stability`) get a `-<backend>` suffix on the default folder, so one renderer never scores against the other's reference. `perf_history.py` tags the commit column `<hash>@<backend>` from the renderer RENDER_OK reports (so an untagged Linux run and an untagged Windows run never share a series), which keeps the CSV schema and plots the two as separate points. `upscale_quality.py` skips FSR on Vulkan (no Vulkan path; owner, 2026-11-10), since 2026-12-30 by what RENDER_OK reports, not by the switch.
+- **`backend=` on `RENDER_OK`** (`Renderer::is_vulkan`). A run that asked for Vulkan and fell back would otherwise look like a pass; `backend_compare.py` fails such a run. `tracer=` and `upscaler=` joined it on 2026-12-30 ("The comparison tools' holes" below).
 - **`tools/backend_compare.py`**: each scene on both renderers from one exe, raw accumulation at scale 1, `--no-vsync`, the display pinned and the clock frozen (`--time 0`). The two EXRs go through the oracle's statistical test (`oracle.test`: image mean within z 4 or 0.2%, no 8 x 8 block off) with the ratio printed as D3D12 / Vulkan, plus the RMSE x1000 of compressed luminance; timings are the RENDER_OK means. `--rr` adds an RR run per backend for timings only, with `--require-rr` so a failed RR shows as nan, not as the native denoiser's time.
 - **The Vulkan validation layer on Windows.** Khronos's stable releases carry Android binaries only, so it comes from the LunarG SDK: `setup.ps1 -VulkanLayer` downloads the signed installer (SHA-256 pinned to LunarG's published hash) and runs it silently with `copy_only=1` into `vendor/vulkan-sdk/<version>`, which leaves the registry, PATH and `VULKAN_SDK` alone. The loader finds it through `VK_ADD_LAYER_PATH`, which `verify.ps1` sets, except when the process is elevated: an elevated loader ignores layer-path variables and reads only `HKLM\SOFTWARE\Khronos\Vulkan\ExplicitLayers`. Claude Code runs elevated on this machine, so `setup.ps1 -RegisterVulkanLayer` adds one value there pointing at the repo's manifest (owner's choice, 2026-11-17); an explicit layer loads only when an app asks for it.
 
-## A one-off device loss under the layer (not explained)
+### A one-off device loss under the layer (not explained)
 
 The first `--vulkan --debug` run with the layer (2026-11-17, release exe, 640 x 400, 16 frames, RR on) lost the device just after the shader compile, with no validation message before it. It has not happened since: the same command ran clean 10 times out of 10 the same day, five with the layer's handle wrapping on (`VK_KHRONOS_VALIDATION_UNIQUE_HANDLES=true`) and five with it off. A first guess, that the layer's handle wrapping broke NGX's direct Vulkan calls, was wrong: the setting tried for it (`handle_wrapping`) is not the layer's key (that is `unique_handles`, "Handle Wrapping" in the manifest), the layer ignored it, and the runs passed anyway, so the change was reverted. If it comes back, note whether it is the first run after a driver, layer or pipeline-cache change.
 
-## Phase 1, first finding: the self-test under the layer
+### Phase 1, first finding: the self-test under the layer
 
 `verify.ps1 -Release -Backend vulkan` (2026-11-17) fails in the self-test at frame 174 (Chess still life) on validation messages. Three families:
 1. `vkCreateShaderModule`: SPIR-V declares `DotProduct` / `DotProductInput4x8BitPacked` without `shaderIntegerDotProduct` enabled on the device.
@@ -27,7 +27,7 @@ All three came from XeSS on Vulkan, not from the renderer's own code (which uses
 
 After the fixes (2026-11-17): `verify.ps1 -Release -Backend vulkan` passes, self-test clean under the layer, oracle GPU/CPU 0.9996 / 1.0061 / 0.9861; `verify.ps1 -Release` (D3D12) passes unchanged.
 
-## Upscaler quality on both renderers (2026-11-17)
+### Upscaler quality on both renderers (2026-11-17)
 
 `tools/upscale_quality.py`, release exe, Classic preset at 1280 x 720, render scale 0.5 (RMSE x1000 of compressed luminance / without the light rim / blurred / sharpness):
 
@@ -43,7 +43,7 @@ After the fixes (2026-11-17): `verify.ps1 -Release -Backend vulkan` passes, self
 
 The two renderers match within a few percent everywhere but DLSS RR on the still camera, 10 % worse on Vulkan (3.79 against 3.44; without the light rim it is 2.18 against 2.16, so most of the difference sits at the light's edge, where pre-exposure matters): the lead for the RR row of phase 1 ("pre-exposure unproven on Vulkan"). XeSS's still score being worse than bilinear is the same on both and older than the layout fix. These tables are no longer comparable with the README's older upscaler table (different code, references and metric revisions).
 
-## Phase 1, the RR row: the still-camera gap is inside NGX (2026-12-10)
+### Phase 1, the RR row: the still-camera gap is inside NGX (2026-12-10)
 
 The lead was wrong. Vulkan hands DLSS RR the same inputs and parameters as D3D12, and NGX's own Vulkan path turns them into a different picture at the light's edge. That is NVIDIA's code, so it was measured and left alone (no workaround). Release exe, RTX 4070 Ti SUPER, driver 621.14, `nvngx_dlssd.dll` 310.9.16, RR preset F on both.
 
@@ -104,7 +104,7 @@ Also from this work:
 - **`CAUSTICA_NGX_LOG=1`** (any value but empty or `0`) turns on NGX's own verbose log on stderr, in both bridges. It shows the snippet versions, app id, preset and creation parameters, and is the quickest way to re-check this after a driver or DLSS update. At that level NGX also writes its own `nvngx*.log` files into the exe's folder.
 - **No validation layer.** `vendor/vulkan-sdk` is gone from the main checkout, while the HKLM entry still points at it. `--vulkan --debug` runs (verify, `rr_stability.py`) therefore went without the layer and printed "validation layer not installed". `tools/setup.ps1 -VulkanLayer` restores it.
 
-## Phase 1, HDR on Windows: not a driver limit (2026-12-10)
+### Phase 1, HDR on Windows: not a driver limit (2026-12-10)
 
 The surface offers both HDR formats, and Vulkan's HDR output passes the same checks as D3D12's. RTX 4070 Ti SUPER, driver 621.14 (package installed 2026-11-05), Vulkan loader 1.4.357. Windows HDR is on, and the window is on the one monitor, a Dell S3422DWG (530 nits peak, SDR white 240 nits).
 
@@ -141,7 +141,7 @@ The surface offers both HDR formats, and Vulkan's HDR output passes the same che
   - every change of the swap chain's colour space prints "vulkan: swap chain <format> / <colour space>" (SDR at startup prints nothing);
   - the full list above when the wanted HDR pair is missing, once per missing pair rather than on every resize.
 
-## Phase 1, the opacity micromap row: ported, and not the Sponza gap (2026-12-10)
+### Phase 1, the opacity micromap row: ported, and not the Sponza gap (2026-12-10)
 
 `VK_EXT_opacity_micromap` is ported and works on the RTX. It gives Vulkan the same gain it gives D3D12, about 5-8 %. The Sponza gap is something else: Vulkan stays about 47 % slower with micromaps on both sides. Driver 621.14 offers `VK_EXT_opacity_micromap` (revision 2, `micromap` feature on) and `VK_KHR_opacity_micromap`. Only Sponza and sponza-cloth have alpha-tested (glTF MASK) materials among the scenes.
 
@@ -177,11 +177,11 @@ D3D12 on compute tracers (`CAUSTICA_NO_SER=1`, 3 runs, OMM on / off): sponza 7.8
 **Checks.** `verify.ps1 -Release -Backend vulkan` passes with the validation layer on: 416 unit tests, among them `micromap_declaration` for the patch. The self-test ran 478 frames with every scene file, Sponza and sponza-cloth included, and raised no validation message. Oracle GPU/CPU 0.9996 / 1.0061 / 0.9861. `verify.ps1 -Release` (D3D12) passes too.
 
 
-## Phase 1, image parity: Vulkan matches D3D12 (2026-12-10)
+### Phase 1, image parity: Vulkan matches D3D12 (2026-12-10, scored again 2026-12-30)
 
-Vulkan renders every scene file within noise of D3D12, and it passes the oracle wherever D3D12 does. One scene, sponza-cloth, and two texture scenes differ beyond noise. The cause is below our code: from the same images, sampler and gradients, the GPU's mip and anisotropic filtering returns slightly different texels through the two APIs. No renderer change was needed. Release exe, RTX 4070 Ti SUPER, driver 621.14.
+The tables here were scored again with a fixed test, and every scene was rendered again: the conclusion holds, with one correction (isotropic filtering does not cure sponza-cloth). See "Image parity scored again" below. Vulkan renders every scene file within noise of D3D12, and it passes the oracle wherever D3D12 does. One scene, sponza-cloth, and two texture scenes differ beyond noise. The cause is below our code: from the same images, sampler and gradients, the GPU's mip and anisotropic filtering returns slightly different texels through the two APIs. No renderer change was needed. Release exe, RTX 4070 Ti SUPER, driver 621.14.
 
-**Oracle (GPU against the CPU reference), default list of 8 scenes, 320 x 240, 1024 GPU / 512 CPU spp.** Each integrator runs against the CPU path tracer (`--integrator N`). The Vulkan runs reuse D3D12's CPU captures (`--reuse-cpu`; the CPU reference is deterministic).
+**Oracle (GPU against the CPU reference), default list of 8 scenes, 320 x 240, 1024 GPU / 512 CPU spp.** Each integrator runs against the CPU path tracer (`--integrator N`). The Vulkan runs reuse D3D12's CPU captures (`--reuse-cpu`; the CPU reference is deterministic). That switch checked nothing then; all 24 references were right (below).
 
 | integrator | D3D12 | Vulkan |
 |---|---|---|
@@ -211,7 +211,7 @@ Some rows pass with little power at 256 spp, so they were rerun at 2048 spp (640
 **sponza-cloth: texture filtering, not the cloth.** It fails at 960 x 600, 1024 spp: ratio 0.9995 and z -1.02 overall, but the blocks at the near left curtain, seen almost edge-on, read 0.964 and 0.972 (block z about -12). Steps, in order:
 - **The cloth state is the same.** `--time 0` freezes the scene with physics off (`reference::at_time`), so both renderers draw each curtain's rest grid. The variant without the curtains' maps passes (1.0001, worst block 1.0018). At mip 0, both renderers' albedo views match pixel for pixel on the same rays. Neither could hold if the geometry differed.
 - **Not sheen, alpha or micromaps.** With sheen 0 it still fails (worst block 0.951). The fabrics (glTF materials 14-19) are OPAQUE. Micromaps on or off gave identical images (micromap row).
-- **Texture filtering.** The curtains take Sponza's base colour, metal-roughness and normal maps. With `anisotropy=1` (isotropic) the scene passes (worst block 0.989). With `lod0_textures=true` (mip 0) it passes (1.0025). The albedo view (`view=2`, 64 spp, same rays on both) on that curtain:
+- **Texture filtering.** The curtains take Sponza's base colour, metal-roughness and normal maps. With `anisotropy=1` (isotropic) the worst block by z reads 0.989, which passed the old test, but it hid a block at 0.971 (z -5.3): the scene fails, so the mip filtering differs too, not only the anisotropic. With `lod0_textures=true` (mip 0) it passes (1.0025). The albedo view (`view=2`, 64 spp, same rays on both) on that curtain:
 
   | albedo view, curtain region, RGB | D3D12 | Vulkan |
   |---|---|---|
@@ -230,23 +230,50 @@ Some rows pass with little power at 256 spp, so they were rerun at 2048 spp (640
 
 **Default list again (960 x 600, 1024 spp)**, from this exe: every ratio, z, worst block and RMSE equals the first comparison table's, Sponza's 0.9993 / -3.90 included.
 
-**Tools added:**
-- `backend_compare.py`:
-  - `--all` takes every pack file by path (the packs are the `scenes/` folders with a `pack.json`);
-  - `--no-pin` leaves out `PINNED`;
-  - a timeout kills the whole process tree;
-  - a failed run's output is kept in `<scene>.<backend>.log`;
-  - `--set key=json` goes to both renderers;
-  - `--timeout` fails a hung scene;
-  - `PINNED` holds per-scene comparison switches;
-  - a pass count is printed at the end.
-- `oracle.py`:
-  - `--reuse-cpu` takes an existing CPU capture, but only when its sidecar (`<capture>.args.json`) holds the same exe and switches;
-  - with `--backend`, the GPU capture's name carries the backend, so both renderers can share one `--out`.
+**Tools added:** `backend_compare.py --all`, `--no-pin`, `--set`, `--timeout` and `PINNED`; `oracle.py --reuse-cpu`, and the backend in the GPU capture's name, so both renderers can share one `--out`. What they do is in their docstrings and `docs/claude/testing.md`.
 
 **Checks.** `verify.ps1 -Release -Backend vulkan` passes with the validation layer on ("validation layer on (1.4.363)", no validation messages): 418 unit tests, 478 self-test frames, oracle 0.9996 / 1.0061 / 0.9861. `verify.ps1 -Release` (D3D12) passes, oracle 0.9993 / 1.0027 / 0.9816. Only Python tools and docs changed, so D3D12's output is as before.
 
-## First comparison table (2026-11-17)
+### The comparison tools' holes, fixed (2026-12-30)
+
+A review (2026-11-25) found that the tools could pass a wrong image or file it under the wrong name. What each fix does:
+- **`oracle.test`, a pixel that is not finite** fails at once, naming the image and the first bad pixel, before the CPU image is clamped (the clamp turns -inf into 0). Pixels so bright that the statistics overflow fail too. The GPU side can't show a NaN: the tracers drop such samples and `post.hlsl` `beauty` ends in `max(c, 0)`, which makes a NaN 0. The saved images were therefore also searched for single black pixels among lit ones; both renderers have them in the same scenes, in like numbers (sparse light, not NaN).
+- **`oracle.test`, every block** meets both limits. Before, only the block with the largest |z| did, so a tiny uniform offset could hide a block 8 % off. The limits are unchanged, and a pass still prints the block with the largest |z|.
+- **A run the CPU traced** (no ray tracing on the device, `CAUSTICA_NO_RT=1`, `--cpu`) is refused before its image or timings are read. `CPU_VIEW` was not enough to go by: it is printed only while the CPU view's renderer exists. RENDER_OK now says `tracer=cpu`, from the state that decides it; the old marks are still looked for, for older builds.
+- **`--d3d12` where there is no D3D12** ends with an error while the arguments are read. Menu > Restart drops both renderer switches as before, so the menu's choice decides.
+- **FSR scored as bicubic.** RENDER_OK says which upscaler made the last frame (`upscaler=`), and `upscale_quality.py` scores a case only when it is the one asked for. The same check found that a Ray Reconstruction that did not start would have been scored as RR there, and timed as RR by `perf_history.py` and `perf_baseline.ps1`; they now leave it out. `motion_error.py` and `rr_stability.py` refuse a run on another renderer than asked for, and a cached reference another renderer made is refused.
+
+The review fixes begun on 2026-12-10 were finished along with it. `--reuse-cpu` compares hashes of the exe, the scene file and the capture itself. A failed run shows its panic message (Rust prints it on the line after "panicked at", which the first version cut off), and a run past its time limit keeps its output. Every run's log is kept, not only a failed one's. `tools/test_compare.py` holds the tests.
+
+### Image parity scored again (2026-12-30)
+
+Release exe of this branch on the same RTX 4070 Ti SUPER. No renderer change lies between the two dates: `main`'s commits since touch the updater, links and the installer, and this branch's touch what RENDER_OK prints. The driver did change, on 2026-12-16, from 621.14 to 621.47, so this is also the re-check after a driver update: the filtering difference is unchanged, and so is Ray Reconstruction's still-camera gap (3.79 against 3.44).
+
+- **The saved captures, fixed test, nothing rendered:** 170 pairs from `--all`, the default list, the 2048 spp reruns and the 48 oracle images get the verdict they had. One other image does not: sponza-cloth with isotropic filtering (above).
+- **They were the right images.** All 170 scenes were rendered again on both renderers, now with logs, each `tracer=gpu`. 328 of the 340 images are bit-identical to 2026-12-10 across the driver change, so those Vulkan images came from the GPU too. The other twelve: eight differ by float rounding (under 4e-6); `dark-side` (two) is spectral photon mapping in fog, which differs as much between two runs of one exe; sponza-cloth's two had been rendered without the pin and are bit-identical to a run with `--no-pin`.
+- **The CPU references were the right ones.** `--reuse-cpu` checked nothing on 2026-12-10, but each reference was written in the same pass as the D3D12 image it judged, and all 24 are bit-identical to fresh ones.
+
+| | scenes | pass | fail |
+|---|---|---|---|
+| every scene file, 640 x 400, 256 spp | 170 | 169 | fairy-lights |
+| default list, 960 x 600, 1024 spp | 12 | 12 | |
+| oracle, path tracer / BDPT / photon mapping, D3D12 | 8 / 8 / 8 | 8 / 8 / 3 | the five photon scenes above |
+| oracle, the same on Vulkan | 8 / 8 / 8 | 8 / 8 / 3 | the same five |
+
+Each failure:
+- **fairy-lights is noise.** The failing block (2, 6) goes to 1 with samples: 0.946 at 256 spp, 0.983 at 2048 (passes), 0.999 at 8192.
+- **sponza-cloth without its pin is the filtering difference.** Shipped settings at 960 x 600, 1024 spp: block 0.964, z -12.4. Isotropic: 0.971 at 1024 spp and 0.975 at 4096, so it does not shrink. At mip 0 it passes at both (0.9991 at 4096). The pin stays, and it is the only one.
+- **The five photon scenes are photon mapping's own bias.** Against the CPU's photon mapping instead of its path tracer, their means agree (0.9998 to 1.0021 on both renderers), and D3D12 against Vulkan passes on all 24 oracle images.
+
+**Rows with little power.** Ten scenes at 256 spp had a mean more than 1 % or a block more than 10 % off and still passed on their noise. All pass at 2048 spp, and six of them, rendered further, at 16,384, where the means close in on 1 (hdri-sunrise-glass 1.093, 1.030, 0.995). As a second look, the same test on compressed luminance l/(1+l), where fireflies weigh little, leaves two of the 170 off at 256 spp: fairy-lights, and texture-loft-corner's known filtering shift (0.9977).
+
+**Open, not Vulkan's:** in shape-material-matrix the bottom right block (7, 7) is darker on the GPU than on the CPU with photon mapping on both sides (0.959 at 512 spp, 0.967 at 2048, so not noise), alike on both renderers. BDPT shows it against the path tracer (0.982).
+
+**Checks (2026-12-30).** `verify.ps1 -Release` passes on D3D12 (oracle 0.9993 / 1.0027 / 0.9816) and on Vulkan with the validation layer on (1.4.363, no messages; 0.9996 / 1.0061 / 0.9861): 423 unit tests and 478 self-test frames each. `verify.ps1` relinked the exe after the scoring; 52 scenes rendered with the final one are the same images (veach-ajar by float rounding). `upscale_quality.py` gives the 2026-12-10 tables again, with FSR on Vulkan reported as "asked for fsr, vulkan ran bicubic", and `rr_stability.py` passes on both (0.00695 and 0.00700). With `CAUSTICA_NO_RT=1`, `backend_compare.py` and `oracle.py` refuse the run; `motion_error.py` and `rr_stability.py` stop with the app's own error and leave no image or result.
+
+**Not run on Linux:** the exe (the CI machine's disk had 2.6 GiB free). `--d3d12`'s refusal is covered there by a unit test only, and that `--vulkan` and no switch still start is read from the code. The tools' time limit was tested on Linux.
+
+### First comparison table (2026-11-17)
 
 `tools/backend_compare.py`, release exe, 960 x 600, 256 frames x 4 spp, RTX 4070 Ti SUPER. Every scene agrees within noise (ratio D3D12 / Vulkan, z, worst 8 x 8 block, RMSE x1000 of compressed luminance); timings are `gpu_ms_mean` / `trace_ms_mean` in ms, raw accumulation, one run each, so they are a first look, not the phase 2 gate:
 
@@ -265,4 +292,4 @@ Some rows pass with little power at 256 spp, so they were rerun at 2048 spp (640
 | blackbody-forge (spectral) | 0.9999 | -0.87 | 0.9982 | 0.94 | 3.68 / 3.60 | 4.17 / 4.09 |
 | hdri-noon-spheres | 0.9996 | -0.32 | 1.0000 | 10.31 | 1.74 / 1.67 | 8.40 / 8.32 |
 
-fairy-lights' z 6.7 passes only through the 0.2 % floor (ratio 1.0005); at 4096 spp it is z 2.23, so it was noise ("Phase 1, image parity"). Read as leads for phase 2: Vulkan is slower on Sponza (+46 %), veach-ajar BDPT (+42 %), the HDRI scene (4.8x) and the spectral scene (+13 %), and faster on fairy-lights (3.2x less GPU time, ReSTIR on there by default) and slightly faster on the simple presets. None of these causes is traced yet; the Sponza gap matches the missing opacity micromaps in the phase 1 table.
+fairy-lights' z 6.7 passes only through the 0.2 % floor (ratio 1.0005); at 4096 spp it is z 2.23, so it was noise ("Phase 1, image parity"). Read as leads for phase 2: Vulkan is slower on Sponza (+46 %), veach-ajar BDPT (+42 %), the HDRI scene (4.8x) and the spectral scene (+13 %), and faster on fairy-lights (3.2x less GPU time, ReSTIR on there by default) and slightly faster on the simple presets. None of these causes is traced yet. The Sponza gap is not the opacity micromaps, which were missing on Vulkan then: with them it stays about 47 % (the opacity micromap row above).
