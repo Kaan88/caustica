@@ -683,6 +683,7 @@ impl Gpu {
         if code != 0 {
             self.up.sr_failed.push(kind);
             self.up.sr_created = None;
+            self.st.upscaled_by = None;
             c.scene_info[3] &= !2;
             self.st.upscale_status =
                 format!("{} failed (0x{code:08x}); bicubic upscaling", kind.label());

@@ -469,6 +469,16 @@ impl Upscaler {
             Self::Xess => "Intel XeSS",
         }
     }
+    /// The name in scene files and on RENDER_OK.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Bilinear => "bilinear",
+            Self::Bicubic => "bicubic",
+            Self::Dlss => "dlss",
+            Self::Fsr => "fsr",
+            Self::Xess => "xess",
+        }
+    }
     pub fn temporal(self) -> bool {
         matches!(self, Self::Dlss | Self::Fsr | Self::Xess)
     }

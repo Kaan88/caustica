@@ -52,6 +52,7 @@ impl Gpu {
         self.prepare_lens(s)?;
         let restir = self.prepare_restir(s)?;
         let sr = self.prepare_upscaler(s);
+        self.upscaled_by = sr;
         // With a temporal upscaler each frame is fresh jittered samples, as with RR: the native
         // denoiser's history and the upscaler do the accumulation, so detail is resolved above
         // the render resolution. (Feeding an accumulated image measured worse: the upscalers
@@ -665,6 +666,7 @@ impl Gpu {
         if code != 0 {
             self.sr_failed.push(kind);
             self.sr_created = None;
+            self.upscaled_by = None;
             c.scene_info[3] &= !2;
             self.upscale_status =
                 format!("{} failed (0x{code:08x}); bicubic upscaling", kind.label());

@@ -430,6 +430,15 @@ fn material_key(s: &Settings) -> Vec<u8> {
     }
     key
 }
+/// `--d3d12` where there is no D3D12: an error, or the run would render with Vulkan under
+/// D3D12's name.
+fn d3d12_exists(windows: bool) -> Result<()> {
+    anyhow::ensure!(
+        windows,
+        "--d3d12: D3D12 exists on Windows only; this build renders with Vulkan (--vulkan, or no switch)"
+    );
+    Ok(())
+}
 impl App {
     fn new() -> Result<Self> {
         let mut s = Settings::default();
@@ -662,7 +671,10 @@ impl App {
                 "--debug" => debug = true,
                 "--vulkan" => vulkan = true,
                 // Overrides Menu → Renderer for one run.
-                "--d3d12" => d3d12 = true,
+                "--d3d12" => {
+                    d3d12_exists(cfg!(windows))?;
+                    d3d12 = true
+                }
                 "--headless" => hidden = true,
                 // Debug: update from a local file or URL, without publishing a release.
                 "--update-from" => {
@@ -2440,8 +2452,10 @@ impl App {
             let backend = if g.is_vulkan() { "vulkan" } else { "d3d12" };
             #[cfg(not(windows))]
             let backend = "vulkan";
+            // `backend` displayed the picture; `tracer` made it. They differ in the software view,
+            // which a device that can't trace (or CAUSTICA_NO_RT=1) falls back to.
             println!(
-                "RENDER_OK frames={} samples={} gpu_ms={:.3} rr={} size={}x{} gpu_ms_mean={:.3} frame_ms_mean={:.3} fence_wait_ms_mean={:.3} trace_ms_mean={:.3} reconstruct_ms_mean={:.3} display_ms_mean={:.3} ui_ms_mean={:.3} backend={} {}",
+                "RENDER_OK frames={} samples={} gpu_ms={:.3} rr={} size={}x{} gpu_ms_mean={:.3} frame_ms_mean={:.3} fence_wait_ms_mean={:.3} trace_ms_mean={:.3} reconstruct_ms_mean={:.3} display_ms_mean={:.3} ui_ms_mean={:.3} backend={} tracer={} upscaler={} {}",
                 self.rendered,
                 g.samples,
                 g.gpu_ms,
@@ -2456,6 +2470,8 @@ impl App {
                 pass_mean[2],
                 pass_mean[3],
                 backend,
+                if self.cpu_view { "cpu" } else { "gpu" },
+                g.upscaled(&self.settings),
                 reference::display::render_ok_meter(&self.settings, g.metered)
             );
             event_loop.exit();
@@ -3784,6 +3800,13 @@ fn run() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn d3d12_is_refused_where_there_is_none() {
+        assert!(super::d3d12_exists(true).is_ok());
+        let e = super::d3d12_exists(false).unwrap_err().to_string();
+        assert!(e.contains("--d3d12") && e.contains("--vulkan"), "{e}");
+    }
+
     #[test]
     fn a_pick_opens_the_selections_tab_and_leaves_render_look_and_export() {
         use super::ui::{Selection as S, Tab};

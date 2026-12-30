@@ -1117,6 +1117,7 @@ impl Gpu {
                     .write(&self.constants, 0, bytemuck::bytes_of(&c))?;
                 None
             };
+            self.st.upscaled_by = sr;
             if path_request.is_some() && self.device.ray_tracing {
                 // Writes only the path records, so it may run before this frame's trace.
                 self.dispatch("trace_paths", 0, [1, 1, 1]);

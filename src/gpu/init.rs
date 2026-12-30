@@ -724,6 +724,7 @@ impl Gpu {
                 pre_exposure: 0.,
                 rr_status,
                 upscale_status: String::new(),
+                upscaled_by: None,
                 rr_active: false,
                 width,
                 height,
