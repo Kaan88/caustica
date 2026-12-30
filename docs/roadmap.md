@@ -292,6 +292,7 @@ Read from the code, not reproduced by a run yet:
 
 ### Platform, CI and release
 - [open] An AI model name can run a command on Windows: `AiConfig::model` (`prefs.json`) reaches `cmd /d /c` unquoted when the AI command-line tool is a `.cmd` wrapper (`src/textscene.rs` `run_cli`), so `&` or `|` in it starts a second command. Restrict the characters.
+- [open] *Show in folder* probably fails for a file on a network drive: `show_in_folder` strips only `\\?\`, so `\\?\UNC\server\share` reaches Explorer as `UNC\server\share` (read from the code, not tried).
 - [open] On Linux, links still open through egui-winit, without the web address check (`platform::is_web_url`) that Windows has.
 - [done 2026-11-29] **v0.13.1:** the Scenes window and scene picker fix (per-frame file system calls, 49 ms a frame), build.rs `profile_dir` for Cargo 1.100's deeper `OUT_DIR` (the runtime DLLs had landed in `build/`), clippy 1.100 loops, CI on Rust 1.100.0. `tools/verify.ps1 -Release` passed (self-test 478 frames, RR, DLAA, the oracle).
 - [done 2026-12-10] **zip 2 to 9.9.0** (Dependabot: Zip Cloaking, symlink targets, AES HMAC bypass): `extract_maps` also skips symlink entries; it already wrote by file name only.
