@@ -927,8 +927,11 @@ impl App {
                 self.show_ui = true;
             }
             // Video export through the dialog: three EXR frames at their own (odd) size while
-            // the window keeps its own, then a long PNG export cancelled while it runs.
+            // the window keeps its own, then a long PNG export cancelled while it runs. In walk
+            // mode: the exports leave the body out, and it is back after each (the check of every
+            // frame's triangles).
             273 => {
+                self.toggle_walk();
                 let folder = std::env::temp_dir().join("caustica-self-test-video");
                 let _ = std::fs::remove_dir_all(&folder);
                 self.open_video_dialog();
@@ -976,6 +979,8 @@ impl App {
             // Viewport commands (UI phase 2): duplicate, hide, show all, delete, the camera
             // reset and scene stepping; the menu, outlines and shortcut sheet get drawn.
             279 => {
+                self.toggle_walk();
+                self.reset_camera();
                 let n = self.settings.objects.len();
                 anyhow::ensure!(n > 0, "No object to duplicate");
                 self.ui.selection = ui::Selection::Object(0);
@@ -1243,10 +1248,28 @@ impl App {
     /// Checks after rendering frame `self.rendered` with the frame settings `s`.
     pub(crate) fn self_test_checks(&mut self, s: &Settings) -> Result<()> {
         let g = self.gpu.as_mut().unwrap();
-        // Every edit must reach the GPU: geometry and light tables match the settings.
-        let vertices = scene::geometry(s);
-        let (emitters, _) =
-            lighting::emitter_table(&vertices, &lighting::materials(s), &lighting::analytic(s));
+        // A running export gets on with every redraw: nothing restarts its accumulation.
+        if let Some(job) = &self.export {
+            let (redraws, last) = self.export_seen;
+            let now = (job.frame, g.samples);
+            anyhow::ensure!(
+                redraws == 0 || job.waiting() || now > last,
+                "Frame {}: the export restarted (frame and samples {last:?}, then {now:?})",
+                self.rendered
+            );
+            self.export_seen = (redraws + 1, now);
+        } else {
+            self.export_seen = Default::default();
+        }
+        // Every edit must reach the GPU: geometry and light tables match the settings (while an
+        // export runs, the scene is the export's).
+        let shown = self.export.as_ref().map_or(s, |job| job.settings());
+        let vertices = scene::geometry(shown);
+        let (emitters, _) = lighting::emitter_table(
+            &vertices,
+            &lighting::materials(shown),
+            &lighting::analytic(shown),
+        );
         anyhow::ensure!(
             g.triangle_count == vertices.len() / 3 && g.emitter_count == emitters.len(),
             "Frame {}: GPU scene is stale ({} / {} triangles, {} / {} emitters)",
@@ -1346,8 +1369,9 @@ impl App {
                     "{bad} of {lit} pixels of the night frame are redder than blue"
                 );
             }
-            // Walking (frames 247-251) draws the avatar into the frame's copy, the head hidden.
-            249 => anyhow::ensure!(
+            // Walking (frames 247-251) draws the avatar into the frame's copy, the head hidden;
+            // 276 and 278 follow an export that finished and one that was cancelled.
+            249 | 276 | 278 if !self.held => anyhow::ensure!(
                 s.objects
                     .iter()
                     .filter(|o| crate::avatar::is_part(o))

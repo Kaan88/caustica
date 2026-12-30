@@ -147,6 +147,8 @@ struct App {
     /// encoder thread can lag a frame or two); `held` this frame.
     hold_frames: u32,
     held: bool,
+    /// Self-test: redraws the running export has had, and its frame and samples after the last.
+    export_seen: (u32, (u32, u32)),
     debug: bool,
     /// The Vulkan renderer on Windows (`--vulkan` or Menu → Renderer; Linux has no other).
     vulkan: bool,
@@ -926,6 +928,7 @@ impl App {
             capture_ui,
             self_test,
             hold_frames: 0,
+            export_seen: Default::default(),
             held: false,
             debug,
             vulkan,
@@ -1209,9 +1212,10 @@ impl App {
         }
         // An export check waits (up to 600 frames) instead of failing on timing.
         self.held = self.self_test
-            && matches!(self.rendered, 145 | 149 | 276)
             && self.export.is_some()
-            && self.hold_frames < 600;
+            && self.hold_frames < 600
+            && (matches!(self.rendered, 145 | 149 | 276)
+                || self.rendered == 277 && self.export_seen.0 < 4);
         self.hold_frames += self.held as u32;
         // A hidden run of the software view captures the finished render, not the first pass.
         if self.hidden
@@ -2857,7 +2861,9 @@ impl ApplicationHandler for App {
                 return Ok(());
             }
             let test = self.orbit_test || self.self_test;
-            if let Some(s) = frozen_for_cpu_view(&self.settings, self.cpu_view, self.hidden, test) {
+            if let Some(mut s) =
+                frozen_for_cpu_view(&self.settings, self.cpu_view, self.hidden, test)
+            {
                 s.validate()?;
                 self.settings = s;
             }
