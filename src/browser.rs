@@ -542,7 +542,13 @@ impl crate::App {
                                 ui.label(egui::RichText::new(t).small());
                             }
                         });
-                        ui.hyperlink_to(egui::RichText::new(&a.page).small(), &a.page);
+                        // From the cached catalogue: a link only when it is a web address.
+                        let page = egui::RichText::new(&a.page).small();
+                        if crate::platform::is_web_url(&a.page) {
+                            ui.hyperlink_to(page, &a.page);
+                        } else {
+                            ui.label(page);
+                        }
                         let mut res = b.res.get(&(a.source, a.kind)).cloned().unwrap_or_else(|| default_res(&a));
                         if !a.resolutions.is_empty() {
                             ui.horizontal(|ui| {

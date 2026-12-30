@@ -2481,7 +2481,14 @@ pub fn show_in_folder(file: &std::path::Path) {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(std::path::Path::new("."))
     };
-    let path = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    // Only a path that exists goes on: the text can come from the preferences file.
+    let path = match std::fs::canonicalize(file) {
+        Ok(path) => path,
+        Err(e) => {
+            eprintln!("Show in folder: {}: {e}", file.display());
+            return;
+        }
+    };
     // canonicalize gives a \\?\ path, which Explorer does not take.
     let text = path
         .to_string_lossy()

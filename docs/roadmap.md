@@ -291,6 +291,8 @@ Read from the code, not reproduced by a run yet:
 - [open] Docs that open branches were changing at the time still need the audit's corrections: the finished items under "Accuracy mode", "Spectral rendering, part 2" and "Realtime preset" here; `testing.md` (build.rs entry count and copied files, `glass_btdf` is no longer a pending truth hook, `check_windows.sh clippy`); the heading level of `d3d12-phase-out.md` and its opacity micromap guess; a tab character in `windows-handoff.md` (`scenes\thumbnails`).
 
 ### Platform, CI and release
+- [open] An AI model name can run a command on Windows: `AiConfig::model` (`prefs.json`) reaches `cmd /d /c` unquoted when the AI command-line tool is a `.cmd` wrapper (`src/textscene.rs` `run_cli`), so `&` or `|` in it starts a second command. Restrict the characters.
+- [open] On Linux, links still open through egui-winit, without the web address check (`platform::is_web_url`) that Windows has.
 - [done 2026-11-29] **v0.13.1:** the Scenes window and scene picker fix (per-frame file system calls, 49 ms a frame), build.rs `profile_dir` for Cargo 1.100's deeper `OUT_DIR` (the runtime DLLs had landed in `build/`), clippy 1.100 loops, CI on Rust 1.100.0. `tools/verify.ps1 -Release` passed (self-test 478 frames, RR, DLAA, the oracle).
 - [done 2026-12-10] **zip 2 to 9.9.0** (Dependabot: Zip Cloaking, symlink targets, AES HMAC bypass): `extract_maps` also skips symlink entries; it already wrote by file name only.
 - [keep] The first tag with the asset-fetch step and the ~870 MB installer exercises them for the first time: check installer size, build time and `LZMANumBlockThreads`, and run the installer on a clean machine.

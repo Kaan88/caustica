@@ -19,12 +19,16 @@ pub fn no_window(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
-/// `text` is a web address (http or https), not a path, a program or another scheme.
+/// `text` is a web address (http or https), not a path, a program or another scheme. Spaces,
+/// control characters and quotes are refused: a quoted argument to rundll32 may not open.
 pub fn is_web_url(text: &str) -> bool {
-    ["http://", "https://"].iter().any(|scheme| {
-        text.get(..scheme.len())
-            .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
-    })
+    let has_address = ["http://", "https://"].iter().any(|scheme| {
+        text.len() > scheme.len()
+            && text
+                .get(..scheme.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+    });
+    has_address && !text.contains(|c: char| c.is_whitespace() || c.is_control() || c == '"')
 }
 
 /// Opens a web page (or on Linux a folder) with whatever the desktop uses for it.
@@ -268,6 +272,13 @@ mod url_tests {
             "https.exe",
             "ftp://a.org",
             "httpé://a.org",
+            "http://",
+            "https://",
+            "https://a.org/b c",
+            "https://a.org/\"b",
+            "https://a.org/\nb",
+            "https://a.org\n",
+            "https://a.org/\0",
         ] {
             assert!(!super::is_web_url(text), "{text}");
         }
