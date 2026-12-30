@@ -156,9 +156,25 @@ Each frame on D3D12 now gets a new compute pass, a readback, and in-place scalin
   - At most 3 files are kept.
 - [x] 2026-11-11 Windows, RTX: 188 thumbnails, no cache file. **`--thumbnails-out` (the installer's thumbnail step) writes no cache file** (`dirs::cache_overridden`). Check that the bundled `thumbnails` folder has no `vulkan-pipelines-*.bin`.
 
-## NGX updater pile-up (found 2026-11-11)
-Each DLSS init makes the driver start `nvngx_update.exe -feature dlssd -bootstrap` (from `DriverStore\...
-v_dispi.inf_*`), and in a long session of headless runs many of them never exit: 2963 after a day of self-tests, oracle and thumbnail runs, about 6 per run during the 188 thumbnail renders, each with a `conhost.exe`. A single run left none. The SDK headers have no switch for it (it follows `Init_with_ProjectID`). Effects: the machine slows down, and any wait on a process tree (`Start-Process -Wait`) never returns. After heavy runs: `Get-Process nvngx_update | Stop-Process -Force`. Open: whether a normal UI session leaves any, and whether `NVSDK_NGX_ENGINE_TYPE_CUSTOM` without a project ID or a driver update avoids it.
+## NGX updater pile-up (found 2026-11-11, fixed 2026-12-30)
+**Cause.** Each DLSS init starts about ten `nvngx_update.exe -api update -feature dlss|dlssd -bootstrap` (from `DriverStore\FileRepository\nv_dispi.inf_*`), direct children of `caustica.exe`. They end one after another, about a second each, so a run shorter than about ten seconds leaves the rest behind and back-to-back runs add up: 2963 after a day of headless runs on 2026-11-11, about 2,500 on 2026-12-10. The SDK headers have no switch for it.
+
+**Fix.** `platform::contain_children` puts the app in a job object that ends its children when it exits or is killed. What must outlive the app (browser, Explorer, the setup, a restart) starts through `platform::spawn_detached`; any new such process must too.
+
+**Measured** 2026-12-30, RTX 4070 Ti SUPER, driver 621.47, 16-frame headless runs with RR, updaters left at the app's exit:
+
+| Build | D3D12 | Vulkan | Killed after 2.5 s |
+|---|---|---|---|
+| without the job (2026-12-10) | 8, 12, 16 after three 3 s runs in a row | 8 after a 3 s run | 8, 13, 18, 23 |
+| with the job | 0 within 1 s of each of 20 runs | 0 (5 runs) | 0 (5 runs) |
+
+Runs of 10 s or more left none in either build; the first runs of a new exe took that long. Without the job the leftovers (6 to 15) were gone 4 to 10 s after the runs stopped. `verify.ps1 -Release` passed and left none.
+
+**Open:**
+- Why thousands stayed on 2026-11-11 and 2026-12-10: the leftovers seen here all ended by themselves, so either the queue only grew faster than it emptied, or some hang.
+- Whether ending an updater early ever leaves a half-written DLSS model; nothing of the sort was seen.
+- Not tried in the real app: a browser link, "show in folder", Menu → Restart, the self-update and the setup. Only the launch function they share is tested, with a harmless child.
+- Builds from before the fix still pile up. After heavy runs with one: `Get-Process nvngx_update | Stop-Process -Force`.
 
 ## The Windows release
 v0.12.0 exists, holding only the AppImage and a `SHA256SUMS` that lists only the AppImage. `tools/release.ps1 -Upload` runs `gh release create`, which fails on an existing tag. Two ways:

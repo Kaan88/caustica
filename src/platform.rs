@@ -39,11 +39,11 @@ pub fn open_url(url: &str) {
 static JOB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Windows: puts this process in a job object that the kernel closes when the process exits,
-/// however it exits, and that kills every process still in it then. Each DLSS init makes the
-/// driver's NGX code start `nvngx_update.exe` children of this process (a queued OTA check, one
-/// at a time, about a second each); without the job a run of short headless renders left them
-/// queued by the thousand. Children that must outlive the app go through [`spawn_detached`].
-/// A failure (an outer job that forbids nesting) is logged and the app runs as before.
+/// however it exits, and that kills every process still in it then. Each DLSS init starts about
+/// ten `nvngx_update.exe` children of this process, which end one after another, about a second
+/// each: without the job, runs shorter than that leave the rest behind, and back-to-back runs
+/// pile them up. Children that must outlive the app go through [`spawn_detached`].
+/// A failure to set the job up is logged and the app runs as before.
 pub fn contain_children() {
     #[cfg(windows)]
     unsafe {
@@ -84,8 +84,9 @@ pub fn contain_children() {
 
 /// Starts a process that must outlive the app (a browser, Explorer, the installer, the app
 /// restarting itself): outside the job of [`contain_children`]. It replaces `cmd`'s creation
-/// flags. When an outer job forbids breaking away, the job stops killing its processes at exit
-/// and the process starts inside it.
+/// flags. A job the app was already in may forbid breaking away: the process then leaves ours
+/// only. One that something put on the app later is asked first and refuses: the process starts
+/// inside both, and ours stops killing its processes at exit.
 pub fn spawn_detached(cmd: &mut Command) -> std::io::Result<std::process::Child> {
     #[cfg(windows)]
     {
@@ -93,14 +94,14 @@ pub fn spawn_detached(cmd: &mut Command) -> std::io::Result<std::process::Child>
         let job = JOB.load(std::sync::atomic::Ordering::Relaxed);
         if job != 0 {
             const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-            match cmd.creation_flags(CREATE_BREAKAWAY_FROM_JOB).spawn() {
+            return match cmd.creation_flags(CREATE_BREAKAWAY_FROM_JOB).spawn() {
+                // ERROR_ACCESS_DENIED: from such a job, or the file itself can't be started,
+                // which must leave the job armed.
                 Err(e) if e.raw_os_error() == Some(5) => {
-                    // ERROR_ACCESS_DENIED: a job above ours lacks JOB_OBJECT_LIMIT_BREAKAWAY_OK.
-                    disarm(job);
-                    cmd.creation_flags(0);
+                    cmd.creation_flags(0).spawn().inspect(|_| disarm(job))
                 }
-                r => return r,
-            }
+                r => r,
+            };
         }
     }
     cmd.spawn()
@@ -236,11 +237,18 @@ fn local_x_server() -> bool {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Write};
     use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::HANDLE;
+    use std::process::Stdio;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
     use windows::Win32::System::JobObjects::{
-        IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JobObjectExtendedLimitInformation, QueryInformationJobObject,
+    };
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess,
+        WaitForSingleObject,
     };
 
     fn in_job(child: &std::process::Child, job: HANDLE) -> bool {
@@ -250,8 +258,8 @@ mod tests {
         result.as_bool()
     }
 
-    /// A plain child is in the app's job; a detached one breaks away, unless an outer job
-    /// forbids that, when the job must no longer kill at exit.
+    /// A plain child is in the app's job; a detached one breaks away, or else the job must no
+    /// longer kill at exit.
     #[test]
     fn job_contains_children_but_not_detached_ones() {
         contain_children();
@@ -289,5 +297,93 @@ mod tests {
         }
         assert!(plain_in);
         assert_eq!(detached_in, !armed);
+    }
+
+    /// Stands in for the app in the test below, which starts it as a process of its own.
+    #[test]
+    #[ignore = "a helper process, not a test"]
+    fn job_helper() {
+        let Ok(mode) = std::env::var("CAUSTICA_JOB_HELPER") else {
+            return;
+        };
+        // A job that allows no breakaway.
+        let strict_job = || unsafe {
+            let job = CreateJobObjectW(None, windows::core::PCWSTR::null()).unwrap();
+            AssignProcessToJobObject(job, GetCurrentProcess()).unwrap();
+        };
+        if mode == "outer" {
+            strict_job();
+        }
+        contain_children();
+        if mode == "inner" {
+            strict_job();
+        }
+        let ping = || {
+            let mut c = Command::new("ping");
+            c.args(["-n", "60", "127.0.0.1"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            c
+        };
+        let plain = no_window(&mut ping()).spawn().unwrap();
+        let detached = spawn_detached(&mut ping()).unwrap();
+        println!("\nCHILDREN {} {}", plain.id(), detached.id());
+        // Until the test holds both processes.
+        let _ = std::io::stdin().read_line(&mut String::new());
+        std::process::exit(7);
+    }
+
+    /// When the app exits or is killed, a plain child dies with it, a detached one lives on,
+    /// and the app's own exit code stays what it was. "outer" and "inner": inside a job that
+    /// forbids breaking away, put on the app before or after ours. Only the second makes ours
+    /// let the plain child live too.
+    #[test]
+    fn detached_children_outlive_the_app_and_plain_ones_do_not() {
+        for mode in ["exit", "kill", "outer", "inner"] {
+            let mut app = Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "platform::tests::job_helper"])
+                .arg("--nocapture")
+                .env("CAUSTICA_JOB_HELPER", mode)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let ids: Vec<u32> = BufReader::new(app.stdout.take().unwrap())
+                .lines()
+                .map_while(Result::ok)
+                .find_map(|l| {
+                    let ids = l.strip_prefix("CHILDREN ")?.split(' ');
+                    Some(ids.map(|n| n.parse().unwrap()).collect())
+                })
+                .expect("the helper started its children");
+            let access = PROCESS_SYNCHRONIZE | PROCESS_TERMINATE;
+            let open = |id| unsafe { OpenProcess(access, false, id) }.unwrap();
+            let (plain, detached) = (open(ids[0]), open(ids[1]));
+            if mode == "kill" {
+                app.kill().unwrap();
+            } else {
+                app.stdin.take().unwrap().write_all(b"\n").unwrap();
+            }
+            let code = app.wait().unwrap().code();
+            let ended = |p, ms| unsafe { WaitForSingleObject(p, ms) } == WAIT_OBJECT_0;
+            let wait = if mode == "inner" { 500 } else { 5000 };
+            let (plain_ended, detached_ended) = (ended(plain, wait), ended(detached, 500));
+            unsafe {
+                for p in [plain, detached] {
+                    let _ = TerminateProcess(p, 0);
+                    let _ = CloseHandle(p);
+                }
+            }
+            assert!(!detached_ended, "{mode}: the detached child died");
+            assert_eq!(
+                plain_ended,
+                mode != "inner",
+                "{mode}: the plain child ended"
+            );
+            if mode != "kill" {
+                assert_eq!(code, Some(7), "{mode}: exit code");
+            }
+        }
     }
 }

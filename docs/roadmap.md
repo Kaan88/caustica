@@ -156,7 +156,7 @@ Work the [keep] items in "Open tails" below, grouped by area, smallest first. An
 
 - The UI review's findings are all fixed (`docs/archive/ui-review.md`); what is left there are the per-batch notes of defaults taken, plus R's meaning (restart against modal rotate) for the owner to decide.
 
-- [open] **NGX updater pile-up on Windows (2026-11-11):** DLSS init leaves the driver's `nvngx_update.exe` running, thousands after a day of headless runs; see `docs/claude/windows-handoff.md` "NGX updater pile-up".
+- [fixed 2026-12-30, checks open] **NGX updater pile-up on Windows (2026-11-11):** the driver's `nvngx_update.exe` children now end with the app (a job object). 20 short RR runs in a row left none; the build before left up to 16 after three. Still to try by hand on Windows: a browser link, "show in folder", Menu → Restart and the self-update outliving the app. Numbers and open questions: `docs/claude/windows-handoff.md` "NGX updater pile-up".
 
 ### Self-update, open items
 
