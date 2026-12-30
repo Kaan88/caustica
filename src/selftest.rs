@@ -792,7 +792,8 @@ impl App {
                     path.clone(),
                 );
                 t.degrees = 30.;
-                let text = unsafe { video::render(g, &self.settings.clone(), t)? };
+                let s = &self.settings;
+                let text = unsafe { video::render(g, s, s, t)? };
                 let made = if video::ffmpeg_available() {
                     path.is_file()
                 } else {

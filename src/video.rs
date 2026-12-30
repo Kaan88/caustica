@@ -832,8 +832,14 @@ pub struct Job {
 }
 impl Job {
     /// Resizes the output to the export size and starts the writer. Video formats fall back to
-    /// PNG frames without ffmpeg; HDR10 needs HDR output.
-    pub unsafe fn start(g: &mut Gpu, s: &Settings, mut options: Options) -> Result<Job> {
+    /// PNG frames without ffmpeg; HDR10 needs HDR output. `s` is the user's settings; `shown` the
+    /// frame's copy of them, whose scene the GPU holds (with the flashlight and the walk avatar).
+    pub unsafe fn start(
+        g: &mut Gpu,
+        shown: &Settings,
+        s: &Settings,
+        mut options: Options,
+    ) -> Result<Job> {
         let mut note = String::new();
         if options.format.video() && !ffmpeg_available() {
             options.format = Format::Png;
@@ -860,23 +866,7 @@ impl Job {
             }
         }
         anyhow::ensure!(options.frames > 0, "No frames to render");
-        let mut v = s.clone();
-        v.scale = 1.;
-        // Progressive at full resolution: DLAA would restart every frame.
-        v.native_aa = false;
-        v.vsync = false;
-        v.rotate = false;
-        v.compare = false;
-        v.battle = false;
-        v.max_samples = options.spp.max(1);
-        if !options.timeline {
-            v.pitch = options.pitch.clamp(-89., 89.);
-            v.distance = options.distance;
-        }
-        // The beauty, whatever debug view is on; light path expressions would only cost time
-        // (and a buffer of the export's size).
-        v.view = 0;
-        v.lpe.clear();
+        let v = job_settings(s, &options);
         let [w, h] = options.size();
         // Back to the window's size when the export can't start (out of memory at 8K, ffmpeg).
         let writer = g
@@ -886,7 +876,7 @@ impl Job {
             Ok(writer) => writer,
             Err(e) => {
                 let [sw, sh] = g.swap_size;
-                g.resize_output(sw, sh, s)?;
+                g.resize_output(sw, sh, shown)?;
                 return Err(e);
             }
         };
@@ -903,10 +893,10 @@ impl Job {
             preview: None,
             note,
             writer,
-            geometry: crate::geometry_key(s),
-            materials: crate::material_key(s),
+            geometry: crate::geometry_key(shown),
+            materials: crate::material_key(shown),
             scene_changed: false,
-            environment: crate::sky::environment_key(s),
+            environment: crate::sky::environment_key(shown),
             environment_changed: false,
             pass: 0,
             meter_frame: None,
@@ -916,10 +906,13 @@ impl Job {
         if job.options.timeline && s.physics.enabled {
             job.physics = Some(Box::new(crate::physics::Sim::new(&job.base)));
         }
-        if job.options.timeline
-            && let Err(e) = job.animate(g, 0.)
-        {
-            let _ = job.finish(g, s, true);
+        let first = if job.options.timeline {
+            job.animate(g, 0.)
+        } else {
+            job.upload(g)
+        };
+        if let Err(e) = first {
+            let _ = job.finish(g, shown, true);
             return Err(e);
         }
         Ok(job)
@@ -938,8 +931,7 @@ impl Job {
             && !self.base.animation.is_empty()
             && self.physics.is_none()
     }
-    /// Puts the animation at `t` into the settings and the GPU scene (new BLAS / TLAS or
-    /// materials when they changed).
+    /// Puts the animation at `t` into the settings and the GPU scene.
     unsafe fn animate(&mut self, g: &mut Gpu, t: f32) -> Result<()> {
         let yaw = self.settings.yaw;
         self.settings = self.base.animation.apply(&self.base, t);
@@ -959,6 +951,11 @@ impl Job {
             }
         }
         self.settings.add_flashlight();
+        self.upload(g)
+    }
+    /// Gives the GPU the scene of `self.settings` (new BLAS / TLAS or materials when it holds
+    /// others).
+    unsafe fn upload(&mut self, g: &mut Gpu) -> Result<()> {
         let geometry = crate::geometry_key(&self.settings);
         let materials = crate::material_key(&self.settings);
         if geometry != self.geometry {
@@ -1140,6 +1137,29 @@ impl Job {
         })
     }
 }
+/// What a GPU export renders, from the user's settings. A turntable or still has the flashlight
+/// where its camera starts; `Job::animate` adds it to each moment of a timeline.
+fn job_settings(s: &Settings, options: &Options) -> Settings {
+    let mut v = s.clone();
+    v.scale = 1.;
+    // Progressive at full resolution: DLAA would restart every frame.
+    v.native_aa = false;
+    v.vsync = false;
+    v.rotate = false;
+    v.compare = false;
+    v.battle = false;
+    v.max_samples = options.spp.max(1);
+    // The beauty, whatever debug view is on; light path expressions would only cost time
+    // (and a buffer of the export's size).
+    v.view = 0;
+    v.lpe.clear();
+    if !options.timeline {
+        v.pitch = options.pitch.clamp(-89., 89.);
+        v.distance = options.distance;
+        v.add_flashlight();
+    }
+    v
+}
 /// A CPU render's frame for `format`: the linear mean for EXR, else the display transform
 /// (`reference::display`, grain seeded by `seed`), at `exposure` (a video's adapted ones, displayed and metered) or, with
 /// none, the still's.
@@ -1188,8 +1208,9 @@ pub fn write_cpu_image_exposed(
     write_image(path, format, quality, &frame, size[0], size[1])
 }
 
-/// An export on the CPU renderer, with no device: the turntable, timeline and high-resolution
-/// still of `Job`, through the same writer. Each frame renders `spp` samples (or until
+/// An export of the user's settings (not a frame's copy: `prepare` adds the flashlight) on the CPU
+/// renderer, with no device: the turntable, timeline and high-resolution still of `Job`, through
+/// the same writer. Each frame renders `spp` samples (or until
 /// `seconds_per_frame`), then goes through the CPU display transform (EXR stays linear). A
 /// turntable keeps one scene and only moves its camera; a timeline frame is the scene at its
 /// time (`reference::prepare`, which also runs the simulation), and with the shutter open it adds
@@ -1484,9 +1505,15 @@ pub fn preview(rgba: &[u8], w: u32, h: u32) -> egui::ColorImage {
     }
     egui::ColorImage::new([pw as usize, ph as usize], pixels)
 }
-/// Renders a whole export before returning (headless `--turntable`, the self-test).
-pub unsafe fn render(g: &mut Gpu, s: &Settings, options: Options) -> Result<String> {
-    let mut job = Job::start(g, s, options)?;
+/// Renders a whole export before returning (headless `--turntable`, the self-test); `shown` and
+/// `s` as for `Job::start`.
+pub unsafe fn render(
+    g: &mut Gpu,
+    shown: &Settings,
+    s: &Settings,
+    options: Options,
+) -> Result<String> {
+    let mut job = Job::start(g, shown, s, options)?;
     while !job.done() {
         // The meter's step for this pass, as the interactive export loop sets it.
         g.meter = job.meter_step();
@@ -1504,16 +1531,36 @@ pub unsafe fn render(g: &mut Gpu, s: &Settings, options: Options) -> Result<Stri
             })
             .and_then(|()| job.after_render(g));
         if let Err(e) = step {
-            let _ = job.finish(g, s, true);
+            let _ = job.finish(g, shown, true);
             return Err(e);
         }
     }
-    job.finish(g, s, false)
+    job.finish(g, shown, false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One flashlight, held where the export's camera starts, on both renderers. The exports used
+    /// to get the frame's copy, which has one already.
+    #[test]
+    fn an_export_has_one_flashlight() {
+        let mut s = Settings::default();
+        s.preset(0);
+        s.flashlight = true;
+        let own = s.lights.len();
+        let mut o = Options::turntable(&s, [32, 24], 3, 2, "a.png".into());
+        [o.pitch, o.distance] = [s.pitch + 5., s.distance + 1.];
+        let orbit = job_settings(&s, &o);
+        assert_eq!(orbit.lights.len(), own + 1);
+        let mut moved = s.clone();
+        [moved.pitch, moved.distance] = [o.pitch, o.distance];
+        assert!(orbit.lights == crate::reference::prepare(&moved, 0.).lights);
+        // `Job::animate` adds the timeline's.
+        o.timeline = true;
+        assert_eq!(job_settings(&s, &o).lights.len(), own);
+    }
 
     #[test]
     fn cpu_turntable_frames_match_the_still() {
