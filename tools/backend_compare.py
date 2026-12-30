@@ -47,7 +47,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import exr  # noqa: E402
 import caustica_run  # noqa: E402
 from caustica_run import Rejected  # noqa: E402
-from oracle import LUM, test  # noqa: E402
+from oracle import LUM, stem_of, test  # noqa: E402
 
 BACKENDS = ('d3d12', 'vulkan')
 # name: extra switches (a scene name, or a preset, plus anything that picks the integrator)
@@ -89,10 +89,6 @@ def scene_args(name):
     if name.startswith('preset:'):
         return ['--preset', name[7:]]
     return ['--scene', os.path.join(ROOT, name) if name.endswith('.json') else name]
-
-
-def stem_of(name):
-    return os.path.splitext(os.path.basename(name))[0] if name.endswith('.json') else name.replace(':', '-')
 
 
 def timings(fields):
@@ -153,7 +149,7 @@ def main():
             pinned.append(f'{stem} ({" ".join(pin)})')
         if not name.endswith('.json'):
             label = name
-        images, times, why = {}, {}, ''
+        images, times, why, no_rr = {}, {}, '', []
         for b in BACKENDS:
             try:
                 times[b] = render([a.exe, f'--{b}', *scene_args(name), *common, *extra, '--no-rr', '--raw',
@@ -169,6 +165,7 @@ def main():
                                 '--frames', str(a.frames)], b, f'{stem}.{b}.rr.png')
                 except Rejected as e:
                     print(f'{label}: {b} RR: {e}', file=sys.stderr)
+                    no_rr.append(b)
                     t = {}
                 times[b]['rr_gpu_ms_mean'] = t.get('gpu_ms_mean', float('nan'))
         if why:
@@ -177,7 +174,7 @@ def main():
             continue
         g, v = images['d3d12'], images['vulkan']
         ratio, z, (bz, br, at), why = test(g, v, 8, a.z, a.floor, ('D3D12', 'Vulkan'))
-        failed += bool(why)
+        failed += bool(why or no_rr)
         if g.shape != v.shape or not np.isfinite(ratio):
             print(f'{label:20} FAIL  {why}', flush=True)
             continue
@@ -186,7 +183,8 @@ def main():
             f'{times[b]["gpu_ms_mean"]:8.2f}/{times[b].get("trace_ms_mean", float("nan")):<8.2f}' for b in BACKENDS)
         if a.rr:
             row += '  ' + '  '.join(f'{times[b]["rr_gpu_ms_mean"]:12.2f}' for b in BACKENDS)
-        print(row + (f'  FAIL {why}; block {at} {br:.4f} z {bz:.2f}' if why else '  ok') + ('  (PINNED)' if pin else ''), flush=True)
+        print(row + (f'  FAIL {why}; block {at} {br:.4f} z {bz:.2f}' if why else '' if no_rr else '  ok')
+              + (f'  FAILED the RR run on {" and ".join(no_rr)}' if no_rr else '') + ('  (PINNED)' if pin else ''), flush=True)
     print(f'{len(names) - failed} of {len(names)} scenes pass')
     if pinned:
         print(f'PINNED, not compared as shipped, where they are known to differ (--no-pin shows it): {", ".join(pinned)}')

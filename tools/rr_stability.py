@@ -11,7 +11,7 @@ import numpy as np
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from caustica_run import clear_frames, measured, same_renderer  # noqa: E402
+from caustica_run import clear_frames, measured, remove, same_renderer  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -65,6 +65,7 @@ def main():
     sequence = output / "stationary"
     if args.before and args.before.resolve() == sequence:
         parser.error("--before is the folder this run writes: give another --output")
+    remove(output / "stationary.run.json")
     clear_frames(sequence, "png")
     command = [str(args.exe.resolve()), *([f"--{args.backend}"] if args.backend else []), "--headless", "--frames", "96",
                "--width", "640", "--height", "480", "--require-rr", "--debug",

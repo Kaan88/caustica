@@ -34,7 +34,8 @@ sdf_march, glass_btdf, or all), so the ratio is the bias of the GPU's shortcut i
 construction; --cpu-set / --gpu-set give one side a setting the other keeps (e.g. --cpu-set
 bounces=64 against the GPU's 6 measures the truncation).
 
-Scenes the CPU reference refuses (reference::unsupported) are reported as SKIP; the CPU side
+A scene the CPU reference says it can't render (REFUSALS) is reported as SKIP, any other error of
+the app (a mistyped scene or setting too) as CPU FAILED; the CPU side
 path-traces unless --cpu-integrator says otherwise (1: BDPT; 2: photon mapping, which takes the
 GPU's --spp as its frame, so its bias matches only with --cpu-spp equal to --gpu-spp; same: the
 GPU's --integrator; a scene file's integrator is overridden either way), and --rgb turns spectral off on both. With
@@ -70,6 +71,16 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LUM = np.array([0.2126, 0.7152, 0.0722], np.float32)
 DEFAULT = ('preset:0,veach-mis,mirror-room,white-furnace,nighthawks,gem-display,aquarium,'
            'shape-material-matrix')
+
+
+# How the app says that the reference has no way to render a scene (src/reference/progressive.rs and
+# prepare.rs). It exits with 1 for these as for every other error, so only the words tell.
+REFUSALS = ("The CPU reference can't render this scene:", "--reference-time doesn't replay the simulation")
+
+
+def refused(code, out):
+    """Whether a CPU run ended because the reference does not do the scene, not on an error."""
+    return code == 1 and any(line.startswith(REFUSALS) for line in out.splitlines())
 
 
 def scene_args(name):
@@ -159,6 +170,8 @@ def scene_file(name):
     """The scene file behind `name`, a path, a title or a file name; None for a preset or when there
     is none. Looked up in this repo as the app does (scenes::find): any case, the packs in the
     app's order. The file found is then what both sides are told to load, by path."""
+    if name.startswith('preset:'):
+        return None
     if os.path.isfile(name):
         return name
     root = os.path.join(ROOT, 'scenes')
@@ -167,9 +180,12 @@ def scene_file(name):
         files = sorted(f for f in os.listdir(os.path.join(root, pack)) if f.endswith('.json') and f != 'pack.json')
         try:
             with open(os.path.join(root, pack, 'pack.json'), encoding='utf-8') as f:
-                files = json.load(f).get('scenes') or files
+                listed = json.load(f)
         except (OSError, ValueError):
-            pass
+            listed = None
+        listed = listed.get('scenes') if isinstance(listed, dict) else None
+        if isinstance(listed, list):
+            files = [f for f in listed if isinstance(f, str) and f.endswith('.json') and not re.search(r'[/\\]', f)] or files
         for file in files:
             path, stem = os.path.join(root, pack, file), os.path.splitext(file)[0]
             try:
@@ -177,10 +193,20 @@ def scene_file(name):
                     scene = json.load(f)
             except (OSError, ValueError):
                 continue
+            if not isinstance(scene, dict):  # some other JSON file
+                continue
             title = scene.get('title') or scene.get('scene_name') or stem
-            if name.lower() in (title.lower(), stem.lower()):
+            if name.lower() in (str(title).lower(), stem.lower()):
                 return path
     return None
+
+
+def stem_of(name):
+    """The file name `name`'s images take: a scene file's own, or the title or preset without what a
+    file name can't hold."""
+    if os.path.isfile(name) or name.endswith('.json'):
+        name = os.path.splitext(re.split(r'[/\\]', name)[-1])[0]
+    return re.sub(r'[<>:"/\\|?*]', '-', name)
 
 
 def made_from(exe_hash, name, scene, args):
@@ -289,7 +315,7 @@ def main():
     print(f'{"scene":28} {"GPU/CPU":>8} {"z":>7}  worst block (ratio, z, row/col)')
     for name in [s for s in a.scenes.split(',') if s]:
         scene = scene_file(name)
-        stem = os.path.splitext(os.path.basename(name))[0] if os.path.isfile(name) else name.replace(':', '-')
+        stem = stem_of(name)
         load = scene_args(os.path.abspath(scene) if scene else name)
         cpu = os.path.join(a.out, stem + f'.cpu{cpu_integrator}.exr')
         gpu = os.path.join(a.out, stem + f'.gpu{a.integrator}' + (f'.{a.backend}' if a.backend else '') + '.exr')
@@ -308,7 +334,7 @@ def main():
             print(f'{name:28} (reusing the CPU capture)', file=sys.stderr)
         else:
             code, out = cpu_render([a.exe, *cpu_args], cpu, made, a.timeout)
-        if code == 1:  # what the app exits with when it refuses the scene
+        if refused(code, out):
             print(f'{name:28} SKIP  {failure(out)[:200]}')
             failed += a.strict
             continue

@@ -131,6 +131,18 @@ class Verdict(unittest.TestCase):
                 self.assertIn('block(s) off', why)
             self.assertEqual(reasons(c, c.copy()), ('', ''))
 
+    def test_compressed_luminance_sees_past_many_shared_bright_pixels(self):
+        """What the plain test can't: 300 shared pixels of 1e6 lift every block's mean so far that a half
+        lit 1.5 times is under all relative limits."""
+        g, c = flat(256), flat(256)
+        g[128:] *= 1.5
+        at = np.random.default_rng(3).choice(256 * 256, 300, replace=False)
+        for image in (g, c):
+            image.reshape(-1, 3)[at] = 1e6
+        self.assertEqual(reasons(g, c), ('', ''))
+        small = [(x / (1 + x)) for x in (g, c)]  # grey images: the same as l/(1+l)
+        self.assertTrue(all('32 block(s) off' in why for why in reasons(*small)))
+
     def test_the_block_limits_are_z_5_and_2_percent(self):
         """Just inside and just outside each one; a block has to break both."""
         def block(offset, z):
@@ -363,9 +375,51 @@ class Files(unittest.TestCase):
                 code, out = self.oracle()
             self.assertIn(says, out)
             self.assertEqual(code, 1, says)
-        # What the app says of a scene the reference has no model for; an error only with --strict.
-        with exe(cpu=(1, 'not modelled')), images():
-            self.assertEqual((self.oracle()[0], self.oracle('--strict')[0]), (0, 1))
+
+    def test_the_oracle_skips_only_what_the_reference_refuses(self):
+        """The app exits with 1 for a mistyped scene as for one the reference has no model for; both
+        used to be a SKIP, and the run a pass."""
+        for error in ('No scene file or scene named sponza-clth', 'Unknown setting exact_glas',
+                      'STARTUP x\nCould not write a.part.exr: disk full'):
+            with exe(cpu=(1, error + '\n')), images():
+                code, out = self.oracle()
+            self.assertIn('CPU FAILED  exit 1: ' + error.splitlines()[-1], out)
+            self.assertEqual(code, 1, error)
+        source = ''
+        for name in ('progressive.rs', 'prepare.rs'):
+            with open(os.path.join(oracle.ROOT, 'src', 'reference', name), encoding='utf-8') as f:
+                source += f.read()
+        for words in oracle.REFUSALS:
+            self.assertIn('"' + words, source, 'the app says it in other words')
+            with exe(cpu=(1, f'STARTUP x\n{words} fur\n')), images():
+                self.assertEqual((self.oracle()[0], self.oracle('--strict')[0]), (0, 1))
+
+    def test_a_scene_name_is_never_a_folder(self):
+        """A path to no file, and a title with a slash, used to name a file in a folder that is not
+        there, which ended the whole run."""
+        for name, stem in (('scenes/builtin/typo.json', 'typo'), ('A/B', 'A-B'), ('C\\D: 1?', 'C-D- 1-'), ('preset:0', 'preset-0')):
+            self.assertEqual(oracle.stem_of(name), stem)
+        names = 'scenes/builtin/typo.json,A/B,preset:0'
+        with exe(code=1), images():
+            code, out = call(oracle.main, '--exe', sys.executable, '--scenes', names, '--out', self.folder)
+        self.assertEqual((code, out.count('GPU FAILED')), (1, 3), out)
+        with exe(), images():
+            code, out = call(backend_compare.main, '--exe', sys.executable, '--scenes', names, '--out', self.folder)
+        self.assertEqual((code, out.count('asked for d3d12')), (1, 3), out)
+
+    def test_a_failed_rr_run_fails_its_scene(self):
+        """backend_compare.py --rr printed the error, called the scene ok and exited 0."""
+        real = caustica_run.capture
+
+        def capture(cmd, path, backend, **more):
+            if '--require-rr' in cmd:
+                raise caustica_run.Rejected('exit 1: DLSS RR unavailable')
+            return real(cmd, path, None, **more)
+        with exe(), images(), mock.patch.object(caustica_run, 'capture', capture):
+            for more, code in (((), 0), (('--rr',), 1)):
+                got, out = call(backend_compare.main, '--exe', sys.executable, '--scenes', 'preset:0', '--out', self.folder, *more)
+                self.assertEqual(got, code, out)
+                self.assertEqual('FAILED the RR run on d3d12 and vulkan' in out, bool(code))
 
     def test_every_run_has_a_time_limit(self):
         calls = []
@@ -407,6 +461,10 @@ class Files(unittest.TestCase):
             self.skipTest(str(e))
         for i in range(32):
             self.file(f'stationary/{i + 65:05}.png')
+        self.file('stationary.run.json', '{"backend": "vulkan"}')
+        with exe(code=1), self.assertRaises(caustica_run.Rejected):
+            call(rr_stability.main, '--exe', 'x', '--output', self.folder)
+        self.assertFalse(os.path.exists(os.path.join(self.folder, 'stationary.run.json')), 'it speaks for frames that are gone')
         with exe(), self.assertRaisesRegex(AssertionError, 'Expected 32 frames in .*, got 0'):
             call(rr_stability.main, '--exe', 'x', '--output', self.folder)
 
@@ -452,6 +510,20 @@ class Reuse(unittest.TestCase):
         made = oracle.made_from('exe1', 'No such scene', oracle.scene_file('No such scene'), [])
         self.assertIsNone(made['scene_sha256'])
         self.assertFalse(oracle.reusable('missing.exr', made))
+
+    def test_other_json_files_do_not_stop_the_search(self):
+        """A list, a title that is no text, a pack that lists another folder's file."""
+        with tempfile.TemporaryDirectory() as root:
+            for path, content in (('builtin/list.json', [1]), ('builtin/number.json', {'title': 7}), ('user/lamp.json', {'title': 'Lamp'}),
+                                  ('list/pack.json', [1]), ('list/a.json', {}), ('odd/pack.json', {'scenes': ['../user/lamp.json', 3]}),
+                                  ('odd/b.json', {})):
+                os.makedirs(os.path.join(root, 'scenes', os.path.dirname(path)), exist_ok=True)
+                with open(os.path.join(root, 'scenes', path), 'w', encoding='utf-8') as f:
+                    json.dump(content, f)
+            with mock.patch.object(oracle, 'ROOT', root):
+                for name, pack in (('lamp', 'user'), ('number', 'builtin'), ('a', 'list'), ('b', 'odd')):
+                    self.assertEqual(os.path.basename(os.path.dirname(oracle.scene_file(name) or '')), pack, name)
+                self.assertIsNone(oracle.scene_file('preset:0'))
 
     def test_the_file_hashed_is_the_file_rendered(self):
         """Found as the app finds it (by title or file name, any case, built-in first, the user's last),

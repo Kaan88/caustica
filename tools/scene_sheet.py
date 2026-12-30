@@ -3,7 +3,7 @@
     python tools/scene_sheet.py [--exe PATH] [--out DIR] [--only SLUG ...] [--frames N]
 
 The sheet is a quick visual check after writing scenes, and a before/after diff for renderer
-changes. Each tile is a PNG capture at 480 x 300 (RR on, as the app starts).
+changes. Each tile is a PNG capture at 480 x 300 (RR on, as the app starts). Exits 1 when a scene failed.
 """
 import argparse
 import json
@@ -36,7 +36,7 @@ def main():
         png = out / f"{slug}.png"
         r = subprocess.run([a.exe, "--headless", "--frames", str(a.frames), "--width", str(a.width), "--height", str(a.height),
                             "--scene", slug, "--capture", str(png)], capture_output=True, text=True, cwd=ROOT)
-        ok = "RENDER_OK" in r.stdout
+        ok = r.returncode == 0 and "RENDER_OK" in r.stdout
         print(f"{slug:28} {'ok' if ok else 'FAILED ' + (r.stderr.strip().splitlines() or [''])[-1]}")
         title = json.loads((ROOT / "scenes" / a.pack / f"{slug}.json").read_text(encoding="utf-8"))["title"]
         tiles.append((title, png if ok else None))
@@ -52,6 +52,7 @@ def main():
     path = out / f"sheet-{a.pack}.png"
     sheet.save(path)
     print(f"sheet: {path}")
+    raise SystemExit(any(png is None for _, png in tiles))
 
 
 if __name__ == "__main__":
