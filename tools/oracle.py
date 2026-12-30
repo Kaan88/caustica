@@ -13,7 +13,9 @@ std(d) / sqrt(pixels) (pixels are independent samples). A scene fails when its m
 more than --z standard errors AND by more than --floor relative (so a long render doesn't fail
 on a 0.05% float difference), or when any block of an 8 x 8 grid does by more than --z + 1 and ten
 times --floor (a localized bias that the whole-image mean hides), or when either image holds a
-pixel that is not finite. Prints one line per scene, with a failing block if there is one, else
+pixel that is not finite or is all black. Only a block that is dark in both images is left out.
+What it can't see: a difference in so few pixels that it looks like noise (one lit pixel in a
+block is one standard error, however bright). Prints one line per scene, with a failing block if there is one, else
 the block with the largest |z|; exits 1 if any failed.
 
 With --time both sides render the scene as it stands at T seconds, frozen (reference::at_time:
@@ -28,7 +30,7 @@ the shutter's moments). --fps must be the scene's timeline rate.
 
 With --cpu-truth the CPU renders the exact versions of the shortcuts it copies from the GPU (the
 named rows of scene::Truth: roulette, firefly, floors, collisions, fog_cutoff, absorption_floor,
-sdf_march, or all), so the ratio is the bias of the GPU's shortcut instead of zero by
+sdf_march, glass_btdf, or all), so the ratio is the bias of the GPU's shortcut instead of zero by
 construction; --cpu-set / --gpu-set give one side a setting the other keeps (e.g. --cpu-set
 bounces=64 against the GPU's 6 measures the truncation).
 
@@ -41,18 +43,17 @@ the scenes measured when the reference was written. --backend picks the GPU side
 CPU side never uses one); with it the GPU capture's name carries the backend, so both renderers can
 share one --out. A GPU run that the CPU traced instead (no ray tracing on the device), or that ran
 on another renderer than --backend, fails its scene before its image is read. Each GPU run's
-command and output go beside its capture as <capture>.log.
+command and output go beside its capture as <capture>.log (<...>.rejected.log for a refused run).
+A run that takes longer than --timeout seconds fails its scene.
 
 --reuse-cpu takes a CPU capture already in --out instead of rendering it again (the CPU reference
 is deterministic), but only when its sidecar (<capture>.args.json, written after each CPU render)
 matches: the same exe and scene file (by hash), the same switches (size, filter, spp, integrator,
 time and every --set), the same CAUSTICA_* variables, and the capture itself unchanged since.
-Otherwise it renders again. A reused capture's dropped count is not shown. A changed mesh, texture
-or HDRI behind an unchanged scene file is not noticed.
+Otherwise it renders again. A reused capture's dropped count is not shown. A changed mesh, texture,
+HDRI or IES profile behind an unchanged scene file is not noticed.
 """
 import argparse
-import glob
-import hashlib
 import json
 import os
 import re
@@ -62,7 +63,8 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import exr  # noqa: E402
-from caustica_run import Rejected, check, failure, run  # noqa: E402
+import caustica_run  # noqa: E402
+from caustica_run import Rejected, clear_frames, failure, remove, sha256  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LUM = np.array([0.2126, 0.7152, 0.0722], np.float32)
@@ -83,36 +85,61 @@ def bad_pixel(name, image):
     return f'{name} image: {bad.sum()} pixel(s) not finite, the first at x {x}, y {y}: {image[y, x]}'
 
 
+# Pixels that differ by more than this have squares past a 32-bit float: broken, not bright.
+TOO_BRIGHT = float(np.sqrt(np.finfo(np.float32).max))
+BLACK = 1e-12  # luminance under which no pixel counts as lit
+
+
+def dark_level(lum):
+    """The mean luminance under which a block of this image counts as dark: 1e-4 of the image's
+    mean, its brightest 1 % of pixels cut down to the 99th percentile first. Without the cut a few
+    very bright pixels would lift the level until every ordinary block is dark."""
+    return 1e-4 * np.minimum(lum, np.quantile(lum, 0.99)).mean()
+
+
 def test(g, c, blocks, z_max, floor, names=('GPU', 'CPU')):
     """Whether `g` agrees with the reference `c`: (ratio, z, block, why). `block` is (z, ratio,
     (row, col)) of a failing block when there is one, else of the block with the largest |z|;
     `why` says what failed and is '' for a pass."""
-    none = (float('nan'), float('nan'), None)
+    nan = float('nan')
+
+    def failed(why):
+        return nan, nan, (nan, nan, None), why
     if g.shape != c.shape:
-        return *none[:2], none, f'image sizes differ: {names[0]} {g.shape}, {names[1]} {c.shape}'
+        return failed(f'image sizes differ: {names[0]} {g.shape}, {names[1]} {c.shape}')
+    if g.ndim != 3 or g.shape[2] != 3:
+        return failed(f'not RGB images: {g.shape}')
     # A NaN makes every comparison below false, which would read as a pass.
     if why := bad_pixel(names[0], g) or bad_pixel(names[1], c):
-        return *none[:2], none, why
-    gl, cl = g @ LUM, c @ LUM
+        return failed(why)
+    # In 64 bits, or a few huge pixels overflow the mean and every difference reads as 0.
+    gl, cl = (x.astype(np.float64) @ LUM.astype(np.float64) for x in (g, c))
+    # An all-black image would leave no block to compare.
+    if black := [n for n, lum in zip(names, (gl, cl)) if lum.max() <= BLACK]:
+        return failed(f'{" and ".join(black)} image: all black')
     d = gl - cl
+    if np.abs(d).max() > TOO_BRIGHT:
+        y, x = np.unravel_index(np.abs(d).argmax(), d.shape)
+        return failed(f'the images differ by {d[y, x]:.3g} at x {x}, y {y}: too bright to judge')
     mean = cl.mean()
     se = d.std() / np.sqrt(d.size)
     z = d.mean() / max(se, 1e-12)
     rel = d.mean() / max(mean, 1e-12)
-    # Finite pixels so bright that their squares overflow would read as z 0, a pass.
-    if not np.isfinite([se, z, rel]).all():
-        return 1 + rel, z, none, 'the statistics overflow (pixels too bright)'
+    if not np.isfinite([mean, se, z, rel]).all():
+        return failed('the statistics overflow (pixels too bright)')
+    dark = min(dark_level(gl), dark_level(cl))
     largest, failing = (0.0, 1.0, None), []
     h, w = d.shape
     for by in range(blocks):
         for bx in range(blocks):
             ys = slice(by * h // blocks, (by + 1) * h // blocks)
             xs = slice(bx * w // blocks, (bx + 1) * w // blocks)
-            db, cb = d[ys, xs], cl[ys, xs]
-            if cb.mean() <= 1e-4 * max(mean, 1e-12):
+            db, gm, cm = d[ys, xs], gl[ys, xs].mean(), cl[ys, xs].mean()
+            # Skipped only when both images are dark there: lit in one alone is a difference.
+            if max(gm, cm) <= dark:
                 continue
             bz = db.mean() / max(db.std() / np.sqrt(db.size), 1e-12)
-            br = 1 + db.mean() / cb.mean()
+            br = 1 + db.mean() / max(cm, dark, 1e-12)
             block = (bz, br, (by, bx))
             if abs(bz) > abs(largest[0]):
                 largest = block
@@ -128,22 +155,36 @@ def test(g, c, blocks, z_max, floor, names=('GPU', 'CPU')):
     return 1 + rel, z, max(failing, key=lambda b: abs(b[0])) if failing else largest, ', '.join(why)
 
 
-def sha256(path):
-    with open(path, 'rb') as f:
-        return hashlib.file_digest(f, 'sha256').hexdigest()
-
-
 def scene_file(name):
-    """The scene file behind `name` (a path or a file name), None for a preset or a title."""
+    """The scene file behind `name`, a path, a title or a file name; None for a preset or when there
+    is none. Looked up in this repo as the app does (scenes::find): any case, the packs in the
+    app's order. The file found is then what both sides are told to load, by path."""
     if os.path.isfile(name):
         return name
-    found = glob.glob(os.path.join(ROOT, 'scenes', '*', glob.escape(name) + '.json'))
-    return found[0] if len(found) == 1 else None
+    root = os.path.join(ROOT, 'scenes')
+    packs = [p for p in os.listdir(root) if os.path.isdir(os.path.join(root, p))] if os.path.isdir(root) else []
+    for pack in sorted(packs, key=lambda p: (p != 'builtin', p == 'user', p)):
+        files = sorted(f for f in os.listdir(os.path.join(root, pack)) if f.endswith('.json') and f != 'pack.json')
+        try:
+            with open(os.path.join(root, pack, 'pack.json'), encoding='utf-8') as f:
+                files = json.load(f).get('scenes') or files
+        except (OSError, ValueError):
+            pass
+        for file in files:
+            path, stem = os.path.join(root, pack, file), os.path.splitext(file)[0]
+            try:
+                with open(path, encoding='utf-8') as f:
+                    scene = json.load(f)
+            except (OSError, ValueError):
+                continue
+            title = scene.get('title') or scene.get('scene_name') or stem
+            if name.lower() in (title.lower(), stem.lower()):
+                return path
+    return None
 
 
-def made_from(exe_hash, name, args):
-    """What a CPU capture depends on, for its sidecar."""
-    scene = scene_file(name)
+def made_from(exe_hash, name, scene, args):
+    """What a CPU capture depends on, for its sidecar; `scene` is `name`'s file."""
     hashed = 'a preset' if name.startswith('preset:') else sha256(scene) if scene else None
     return {'exe_sha256': exe_hash, 'scene_sha256': hashed, 'args': args,
             'env': {k: v for k, v in sorted(os.environ.items()) if k.startswith('CAUSTICA_')}}
@@ -159,6 +200,23 @@ def reusable(capture, made):
             return json.load(f) == {**made, 'capture_sha256': sha256(capture)}
     except (OSError, ValueError):
         return False
+
+
+def cpu_render(cmd, path, made, timeout):
+    """Renders the CPU reference to `path` and writes its sidecar: (exit code, output). The image
+    takes its name only when the run succeeded."""
+    stem, ext = os.path.splitext(path)
+    part = f'{stem}.part{ext}'
+    # The sidecar goes first, so an interrupted render can't leave one that vouches for it.
+    remove(part, path + '.args.json')
+    code, out = caustica_run.run([*cmd, '--capture', part], timeout)
+    if code == 0 and not ('REFERENCE_OK' in out and os.path.isfile(part)):
+        code, out = -1, out + 'exit 0, but no REFERENCE_OK or no image'
+    if code == 0:
+        os.replace(part, path)
+        with open(path + '.args.json', 'w', encoding='utf-8') as f:
+            json.dump({**made, 'capture_sha256': sha256(path)}, f)
+    return code, out
 
 
 def main():
@@ -195,6 +253,7 @@ def main():
                    help="the GPU side's renderer (default: the exe's own, D3D12 on Windows, Vulkan on Linux)")
     p.add_argument('--reuse-cpu', action='store_true',
                    help='use a CPU capture already in --out instead of rendering it again')
+    p.add_argument('--timeout', type=float, default=3600, help='seconds per run before the scene fails')
     a = p.parse_args()
     # A relative path fails in subprocess on Windows unless the cwd is the repo root.
     a.exe = os.path.abspath(a.exe)
@@ -229,7 +288,9 @@ def main():
     failed = 0
     print(f'{"scene":28} {"GPU/CPU":>8} {"z":>7}  worst block (ratio, z, row/col)')
     for name in [s for s in a.scenes.split(',') if s]:
-        stem = name.replace(':', '-')
+        scene = scene_file(name)
+        stem = os.path.splitext(os.path.basename(name))[0] if os.path.isfile(name) else name.replace(':', '-')
+        load = scene_args(os.path.abspath(scene) if scene else name)
         cpu = os.path.join(a.out, stem + f'.cpu{cpu_integrator}.exr')
         gpu = os.path.join(a.out, stem + f'.gpu{a.integrator}' + (f'.{a.backend}' if a.backend else '') + '.exr')
         # The CPU reference path-traces by default, the judge for every GPU integrator.
@@ -239,55 +300,40 @@ def main():
         # shrinking per frame), so the CPU takes the GPU's frames: same --spp, and the same
         # frame count needs --cpu-spp equal to --gpu-spp.
         frames_cpu = ['--spp', str(per)] if cpu_integrator == 2 else []
-        cpu_args = [*scene_args(name), *size, *when, *frames_cpu, *cpu_extra,
+        cpu_args = [*load, *size, *when, *frames_cpu, *cpu_extra,
                     '--set', f'integrator={cpu_integrator}', '--set', f'firefly={a.firefly}', '--reference', str(a.cpu_spp)]
-        made = made_from(exe_hash, name, cpu_args)
+        made = made_from(exe_hash, name, scene, cpu_args)
         if a.reuse_cpu and reusable(cpu, made):
             code, out = 0, ''
             print(f'{name:28} (reusing the CPU capture)', file=sys.stderr)
         else:
-            # Gone first, so an interrupted render can't leave a record that vouches for it.
-            if os.path.exists(cpu + '.args.json'):
-                os.remove(cpu + '.args.json')
-            code, out = run([a.exe, *cpu_args, '--capture', cpu])
-            if code == 0:
-                with open(cpu + '.args.json', 'w', encoding='utf-8') as f:
-                    json.dump({**made, 'capture_sha256': sha256(cpu)}, f)
-        if code != 0:
-            print(f'{name:28} SKIP  {failure(out)[:200] if out.strip() else f"exit {code}"}')
+            code, out = cpu_render([a.exe, *cpu_args], cpu, made, a.timeout)
+        if code == 1:  # what the app exits with when it refuses the scene
+            print(f'{name:28} SKIP  {failure(out)[:200]}')
             failed += a.strict
+            continue
+        if code != 0:
+            print(f'{name:28} CPU FAILED  exit {code}: {failure(out)[:300]}')
+            failed += 1
             continue
         # The path tracer's dropped NaN/Inf samples (audit B4), summed over the CPU render.
         m = re.search(r'dropped=(\d+)', out)
         dropped = f'  dropped={m.group(1)}' if m and int(m.group(1)) else ''
         frames = max(1, a.gpu_spp // per)
-        if a.blur_frame is not None:
+        cmd = [a.exe, '--headless', *load, *size, '--no-rr', '--raw', '--scale', '1', '--spp', str(per),
+               '--set', f'firefly={a.firefly}', '--set', f'integrator={a.integrator}', *gpu_extra]
+        frame = None
+        if a.blur_frame is None:
+            cmd += ['--samples', str(frames * per), '--frames', str(frames)]
+        else:
             # No dot: the export would take what follows it for an extension.
             folder = os.path.join(a.out, stem + '-frames')
-            os.makedirs(folder, exist_ok=True)
-            cmd = [a.exe, '--headless', *scene_args(name), *size, '--no-rr', '--raw',
-                   '--scale', '1', '--spp', str(per), '--set', f'firefly={a.firefly}',
-                   '--set', f'integrator={a.integrator}', *gpu_extra, '--turntable', folder,
-                   '--turntable-timeline', '--turntable-format', 'exr',
-                   '--turntable-spp', str(frames * per)]
-            code, out = run(cmd)
+            clear_frames(folder, 'exr')
             frame = os.path.join(folder, f'{a.blur_frame + 1:05}.exr')
-            if code == 0 and os.path.exists(frame):
-                os.replace(frame, gpu)
-            elif code == 0:
-                code, out = 1, 'no frame ' + frame
-        else:
-            cmd = [a.exe, '--headless', *scene_args(name), *size, '--no-rr', '--raw',
-                   '--scale', '1', '--spp', str(per), '--samples', str(frames * per),
-                   '--frames', str(frames), '--set', f'firefly={a.firefly}',
-                   '--set', f'integrator={a.integrator}', *gpu_extra, '--capture', gpu]
-            code, out = run(cmd)
-        with open(gpu + '.log', 'w', encoding='utf-8') as f:
-            f.write(f'{cmd}\nexe sha256 {exe_hash}, exit {code}\n{out}')
+            cmd += ['--turntable', folder, '--turntable-timeline', '--turntable-format', 'exr',
+                    '--turntable-spp', str(frames * per)]
         try:
-            if code != 0:
-                raise Rejected(failure(out))
-            check(out, a.backend)
+            caustica_run.capture(cmd, gpu, a.backend, timeout=a.timeout, made=frame)
         except Rejected as e:
             print(f'{name:28} GPU FAILED  {str(e)[:300]}')
             failed += 1

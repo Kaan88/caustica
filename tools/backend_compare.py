@@ -27,14 +27,14 @@ Sponza and the HDRI scene need tools/fetch_assets.ps1. Exits 1 if any scene fail
 each scene at its own settings and integrator; the self-test's catalogue), by path. A run that
 takes longer than --timeout seconds fails its scene (its whole process tree is killed). --set
 key=json goes to both renderers for every scene. Every run's command, exe hash and full output are
-kept beside its capture as <scene>.<backend>.log (they show later what made the image); when a run
-fails, the table shows its panic if there is one.
+kept beside its capture as <scene>.<backend>.log (they show later what made the image); a refused
+run's go to <scene>.<backend>.rejected.log, and the table shows its panic if there is one.
 
-Scenes in PINNED are compared with switches that take out a difference below our code (engine-notes
-"D3D12 phase-out", image parity): sponza-cloth reads its textures at mip 0, since the GPU's mip
-and anisotropic filtering return slightly different texels through D3D12 and Vulkan from the same
-images, sampler and gradients, which its near curtain, seen edge-on, turns into a 4 % block.
---no-pin compares them as shipped (the re-check after a driver update).
+Scenes in PINNED differ between the renderers as shipped, for a reason not found yet. They are
+compared with switches that take that difference out, only so that the rest of the scene is still
+checked; the summary names them. sponza-cloth reads its textures at mip 0: with mips, its near
+curtain, seen edge-on, is 4 % off (engine-notes "D3D12 phase-out", image parity). --no-pin
+compares them as shipped.
 """
 import argparse
 import glob
@@ -45,8 +45,9 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import exr  # noqa: E402
-from caustica_run import Rejected, check, failure, run  # noqa: E402
-from oracle import LUM, sha256, test  # noqa: E402
+import caustica_run  # noqa: E402
+from caustica_run import Rejected  # noqa: E402
+from oracle import LUM, test  # noqa: E402
 
 BACKENDS = ('d3d12', 'vulkan')
 # name: extra switches (a scene name, or a preset, plus anything that picks the integrator)
@@ -94,13 +95,9 @@ def stem_of(name):
     return os.path.splitext(os.path.basename(name))[0] if name.endswith('.json') else name.replace(':', '-')
 
 
-def timings(out, backend):
-    """(the RENDER_OK means, '') of a run the GPU traced on `backend`, else (None, why not)."""
-    try:
-        fields = check(out, backend)
-    except Rejected as e:
-        return None, str(e)
-    return {k: float(fields[k]) for k in FIELDS if k in fields}, ''
+def timings(fields):
+    """The means of a run's RENDER_OK fields."""
+    return {k: float(fields[k]) for k in FIELDS if k in fields}
 
 
 def compressed(a):
@@ -126,7 +123,6 @@ def main():
     a = p.parse_args()
     # A relative path fails in subprocess on Windows unless the cwd is the repo root.
     a.exe = os.path.abspath(a.exe)
-    exe_hash = sha256(a.exe)
     w, h = a.size.split('x')
     os.makedirs(a.out, exist_ok=True)
     common = ['--headless', '--no-vsync', '--width', w, '--height', h, '--time', '0',
@@ -142,38 +138,39 @@ def main():
         print('note: --all given, so --scenes is ignored', file=sys.stderr)
     names = catalogue(ROOT) if a.all \
         else [s for s in (a.scenes or ','.join(DEFAULT)).split(',') if s]
-    failed = 0
+    failed, pinned = 0, []
 
-    def render(cmd, backend, log):
-        """One run's (timings, why it can't be used); its log is kept either way."""
-        code, out = run(cmd, a.timeout)
-        with open(os.path.join(a.out, log), 'w', encoding='utf-8') as f:
-            f.write(f'{cmd}\nexe sha256 {exe_hash}, exit {code}\n{out}')
-        return timings(out, backend) if code == 0 else (None, f'exit {code}: ' + failure(out)[:240])
+    def render(cmd, backend, path):
+        """One accepted run's timings, its image filed as `path`; Rejected for any other."""
+        path = os.path.join(a.out, path)
+        return timings(caustica_run.capture(cmd, path, backend, timeout=a.timeout, log=os.path.splitext(path)[0] + '.log'))
 
     for name in names:
         stem = label = stem_of(name)
-        extra = DEFAULT.get(name, []) + ([] if a.no_pin else PINNED.get(stem, []))
+        pin = [] if a.no_pin else PINNED.get(stem, [])
+        extra = DEFAULT.get(name, []) + pin
+        if pin:
+            pinned.append(f'{stem} ({" ".join(pin)})')
         if not name.endswith('.json'):
             label = name
         images, times, why = {}, {}, ''
         for b in BACKENDS:
-            path = os.path.join(a.out, f'{stem}.{b}.exr')
-            t, err = render([a.exe, f'--{b}', *scene_args(name), *common, *extra, '--no-rr', '--raw',
-                             '--scale', '1', '--spp', str(a.spp), '--samples', str(a.frames * a.spp),
-                             '--frames', str(a.frames), '--capture', path], b, f'{stem}.{b}.log')
-            if t is None:
-                why = f'{b}: {err}'
+            try:
+                times[b] = render([a.exe, f'--{b}', *scene_args(name), *common, *extra, '--no-rr', '--raw',
+                                   '--scale', '1', '--spp', str(a.spp), '--samples', str(a.frames * a.spp),
+                                   '--frames', str(a.frames)], b, f'{stem}.{b}.exr')
+            except Rejected as e:
+                why = f'{b}: {str(e)[:300]}'
                 break
-            times[b] = t
-            images[b] = exr.read(path)
+            images[b] = exr.read(os.path.join(a.out, f'{stem}.{b}.exr'))
             if a.rr:
-                t, err = render([a.exe, f'--{b}', *scene_args(name), *common, *extra, '--require-rr',
-                                 '--frames', str(a.frames), '--capture', os.path.join(a.out, f'{stem}.{b}.rr.png')],
-                                b, f'{stem}.{b}.rr.log')
-                if t is None:
-                    print(f'{label}: {b} RR: {err}', file=sys.stderr)
-                times[b]['rr_gpu_ms_mean'] = t['gpu_ms_mean'] if t else float('nan')
+                try:
+                    t = render([a.exe, f'--{b}', *scene_args(name), *common, *extra, '--require-rr',
+                                '--frames', str(a.frames)], b, f'{stem}.{b}.rr.png')
+                except Rejected as e:
+                    print(f'{label}: {b} RR: {e}', file=sys.stderr)
+                    t = {}
+                times[b]['rr_gpu_ms_mean'] = t.get('gpu_ms_mean', float('nan'))
         if why:
             print(f'{label:20} FAILED  {why}', flush=True)
             failed += 1
@@ -189,8 +186,10 @@ def main():
             f'{times[b]["gpu_ms_mean"]:8.2f}/{times[b].get("trace_ms_mean", float("nan")):<8.2f}' for b in BACKENDS)
         if a.rr:
             row += '  ' + '  '.join(f'{times[b]["rr_gpu_ms_mean"]:12.2f}' for b in BACKENDS)
-        print(row + (f'  FAIL {why}; block {at} {br:.4f} z {bz:.2f}' if why else '  ok'), flush=True)
+        print(row + (f'  FAIL {why}; block {at} {br:.4f} z {bz:.2f}' if why else '  ok') + ('  (PINNED)' if pin else ''), flush=True)
     print(f'{len(names) - failed} of {len(names)} scenes pass')
+    if pinned:
+        print(f'PINNED, not compared as shipped, where they are known to differ (--no-pin shows it): {", ".join(pinned)}')
     sys.exit(1 if failed else 0)
 
 

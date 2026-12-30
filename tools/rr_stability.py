@@ -11,7 +11,7 @@ import numpy as np
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from caustica_run import measured  # noqa: E402
+from caustica_run import clear_frames, measured, same_renderer  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -36,7 +36,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, default=ROOT / "target/release/caustica.exe")
     parser.add_argument("--output", type=Path, default=ROOT / "captures/rr-stability/regression")
-    parser.add_argument("--before", type=Path, help="Optional existing baseline sequence for comparison")
+    parser.add_argument("--before", type=Path, help="An earlier run's stationary folder to compare with (made on the same renderer)")
     parser.add_argument("--backend", choices=["d3d12", "vulkan"], help="renderer: d3d12 or vulkan (default: the exe's own, D3D12 on Windows, Vulkan on Linux)")
     args = parser.parse_args()
     output = args.output.resolve()
@@ -63,15 +63,21 @@ def main():
     settings = output / "edges.json"
     settings.write_text(json.dumps(scene), encoding="utf-8")
     sequence = output / "stationary"
+    if args.before and args.before.resolve() == sequence:
+        parser.error("--before is the folder this run writes: give another --output")
+    clear_frames(sequence, "png")
     command = [str(args.exe.resolve()), *([f"--{args.backend}"] if args.backend else []), "--headless", "--frames", "96",
                "--width", "640", "--height", "480", "--require-rr", "--debug",
                "--settings", str(settings), "--capture-sequence", str(sequence)]
     # Fails unless the GPU traced on the renderer asked for.
     fields = measured(command, args.backend, ROOT)
+    # Which renderer made the sequence, for a later --before.
+    (output / "stationary.run.json").write_text(json.dumps({"backend": fields.get("backend")}), encoding="utf-8")
     metrics, mean = analyze(sequence)
     Image.fromarray(np.uint8(np.clip(mean, 0, 1) * 255)).save(output / "mean.png")
     report = {"backend": fields.get("backend"), "after": metrics}
     if args.before:
+        same_renderer(args.before.resolve(), fields)
         baseline, _ = analyze(args.before.resolve())
         report["before"] = baseline
         report["edge_shimmer_reduction_percent"] = 100 * (1 - metrics["edge_temporal_std"] / baseline["edge_temporal_std"])
