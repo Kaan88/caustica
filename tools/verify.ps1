@@ -2,6 +2,7 @@
 param([switch]$Release, [ValidateSet("", "d3d12", "vulkan")][string]$Backend = "")
 $ErrorActionPreference = 'Stop'
 $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+. (Join-Path $PSScriptRoot 'run_check.ps1')
 Push-Location -LiteralPath $projectRoot
 $previousTarget = $env:CARGO_TARGET_DIR
 $env:CARGO_TARGET_DIR = Join-Path $projectRoot 'target/validation'
@@ -21,7 +22,7 @@ try {
     if ($LASTEXITCODE -ne 0) {throw 'Build failed'}
     $exe = Join-Path $env:CARGO_TARGET_DIR "$profile/caustica.exe"
     New-Item -ItemType Directory -Force captures | Out-Null
-    function Invoke-Renderer([string]$runName,[string[]]$options) {
+    function Invoke-Renderer([string]$runName,[string[]]$options,[string]$upscaler='') {
         # Release is a GUI-subsystem executable. Explicitly wait and inspect its exit code.
         $stdout=Join-Path $projectRoot "captures/$runName.stdout.txt"
         $stderr=Join-Path $projectRoot "captures/$runName.stderr.txt"
@@ -30,14 +31,18 @@ try {
         if ($Backend) {$options = @("--$Backend") + $options}
         $process=Start-Process -FilePath $exe -ArgumentList $options -PassThru -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr
         $null=$process.Handle # keeps the exit code readable after exit
-        $process.WaitForExit()
-        Get-Content -LiteralPath $stderr | ForEach-Object {Write-Host $_}
-        Get-Content -LiteralPath $stdout | ForEach-Object {Write-Host $_}
-        if ($process.ExitCode -ne 0) {throw "$runName failed with exit code $($process.ExitCode)"}
+        $ended=$process.WaitForExit(1800000)
+        if (-not $ended) {$process.Kill(); $process.WaitForExit()}
+        Get-Content -LiteralPath $stderr -Encoding utf8 | ForEach-Object {Write-Host $_}
+        Get-Content -LiteralPath $stdout -Encoding utf8 | ForEach-Object {Write-Host $_}
+        if (-not $ended) {throw "$runName did not end in 30 minutes"}
+        # The exit code alone would pass a run the CPU traced, or one on another renderer.
+        $problem=Get-RunProblem $process.ExitCode $stdout $stderr $Backend $upscaler
+        if ($problem) {throw "$runName failed: $problem"}
     }
     Invoke-Renderer 'integration' @('--self-test','--width','960','--height','720','--capture-ui','--capture','captures/validation-ui.png')
-    Invoke-Renderer 'rr-quality' @('--headless','--frames','32','--width','960','--height','720','--scale','0.666667','--require-rr','--debug','--capture','captures/rr-quality.png')
-    Invoke-Renderer 'rr-dlaa' @('--headless','--frames','16','--width','640','--height','480','--scale','1','--require-rr','--debug','--capture','captures/rr-dlaa.exr')
+    Invoke-Renderer 'rr-quality' @('--headless','--frames','32','--width','960','--height','720','--scale','0.666667','--require-rr','--debug','--capture','captures/rr-quality.png') 'rr'
+    Invoke-Renderer 'rr-dlaa' @('--headless','--frames','16','--width','640','--height','480','--scale','1','--require-rr','--debug','--capture','captures/rr-dlaa.exr') 'rr'
     Invoke-Renderer 'raw' @('--headless','--frames','32','--width','640','--height','480','--no-rr','--raw','--debug','--capture','captures/raw.png')
     # GPU against the CPU reference on three scenes at low sample counts (roadmap Plan step 4).
     # The test is statistical (tools/oracle.py), so few samples widen its tolerance but keep it

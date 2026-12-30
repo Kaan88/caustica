@@ -215,6 +215,9 @@ pub struct GpuState {
     /// offscreen image of the swap chain's format and size, so captures are the same.
     pub headless: bool,
     pub upscale_status: String,
+    /// The temporal upscaler that made the last frame's output; `None` when none was asked for or
+    /// it could not run (the spatial filter then did it).
+    pub upscaled_by: Option<Upscaler>,
     pub rr_status: String,
     pub rr_active: bool,
     /// Output size: the size of the output textures (10, 13, 14, 18, 26). Equal to the
@@ -254,6 +257,18 @@ impl GpuState {
         };
         let [white, peak] = self.hdr_levels;
         [white * scale, peak * scale].map(|nits| nits.min(10000.))
+    }
+    /// What brought the last frame to the output size, for RENDER_OK's `upscaler=`: what ran, not
+    /// what was asked for (an unavailable upscaler falls back to bicubic). `none` at 100 %, unless
+    /// RR or an upscaler ran there (DLAA).
+    pub fn upscaled(&self, s: &crate::scene::Settings) -> &'static str {
+        match self.upscaled_by {
+            Some(kind) => kind.key(),
+            None if self.rr_active => "rr",
+            None if self.rw >= self.width && self.rh >= self.height => "none",
+            None if s.upscaler == Upscaler::Bilinear => Upscaler::Bilinear.key(),
+            None => Upscaler::Bicubic.key(),
+        }
     }
 }
 /// Round-to-nearest-even f32 → IEEE half; values past 65504 become infinity.
@@ -936,6 +951,44 @@ mod tests {
         assert_eq!(pre_exposure(0., 1e30), 2f32.powi(40));
         let m = scale_constants(&bytemuck::Zeroable::zeroed(), 14, 0.5);
         assert_eq!(m.meter_ctrl, [8, 14, 0, 0.5f32.to_bits()]);
+    }
+    /// RENDER_OK's `upscaler=` names what ran: an upscaler that could not run reads bicubic, or a
+    /// benchmark would file the fallback under its name.
+    #[test]
+    fn upscaled_names_what_ran() {
+        use crate::scene::{Settings, Upscaler};
+        let ran_at = |upscaled_by, rr_active, rw, rh, asked| {
+            let st = GpuState {
+                upscaled_by,
+                rr_active,
+                rw,
+                rh,
+                width: 100,
+                height: 80,
+                ..Default::default()
+            };
+            st.upscaled(&Settings {
+                upscaler: asked,
+                ..Default::default()
+            })
+        };
+        let ran = |by, rr, rw: u32, asked| ran_at(by, rr, rw, rw * 4 / 5, asked);
+        assert_eq!(ran(None, false, 50, Upscaler::Fsr), "bicubic");
+        assert_eq!(ran(Some(Upscaler::Fsr), false, 50, Upscaler::Fsr), "fsr");
+        assert_eq!(ran(None, false, 50, Upscaler::Bilinear), "bilinear");
+        assert_eq!(ran(None, true, 50, Upscaler::Dlss), "rr");
+        assert_eq!(ran(None, false, 100, Upscaler::Fsr), "none");
+        // One side short of the output still goes through the filter (post.hlsl `native_upscaled`).
+        assert_eq!(ran_at(None, false, 100, 79, Upscaler::Dlss), "bicubic");
+        // DLAA: RR or an upscaler at 100 %.
+        assert_eq!(ran(None, true, 100, Upscaler::Dlss), "rr");
+        assert_eq!(
+            ran(Some(Upscaler::Dlss), false, 100, Upscaler::Dlss),
+            "dlss"
+        );
+        for u in Upscaler::ALL {
+            assert_eq!(serde_json::to_value(u).unwrap(), u.key());
+        }
     }
     #[test]
     fn lpe_layers_are_named_by_their_expression() {

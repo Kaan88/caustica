@@ -17,11 +17,10 @@ Usage, from the repo root:
     python tools/native_aa.py --exe target/baseline/debug/caustica.exe --tag main --filter none
 --filter none passes no pixel_filter (builds before the setting, which are box filtered);
 box / gauss / bh set it. --width sets the filter width. References are rendered once per
-scene, filter and width, and reused. Edge crops go to <out>/<tag>_<scene>_<case>.png.
+scene, filter and width, and reused by runs on the renderer that made them. Edge crops go to <out>/<tag>_<scene>_<case>.png.
 """
 import argparse
 import json
-import subprocess
 import sys
 from pathlib import Path
 
@@ -30,6 +29,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import exr  # noqa: E402
+from caustica_run import capture, same_renderer  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 FILTERS = {"none": None, "box": 0, "gauss": 1, "bh": 2}
@@ -47,10 +47,9 @@ EDGES = {
 
 
 def render(exe, out, scene, extra):
-    command = [str(exe), "--headless", "--width", "640", "--height", "480", "--no-rr", *scene, *extra,
-               "--set", "auto_exposure=false", "--set", "eyes=false", "--capture", str(out)]
-    subprocess.run(command, cwd=ROOT, check=True, stdout=subprocess.DEVNULL,
-                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    # Refused unless the GPU traced it (caustica_run.py).
+    return capture([exe, "--headless", "--width", "640", "--height", "480", "--no-rr", *scene, *extra,
+                    "--set", "auto_exposure=false", "--set", "eyes=false"], out, cwd=ROOT)
 
 
 def compressed(a):
@@ -93,7 +92,7 @@ def main():
             mask = np.hypot(gx, gy) > 0.05
             for config, extra in [("raw", ["--raw"]), ("denoised", [])]:
                 path = out / f"{args.tag}_{scene}_{case}_{config}.exr"
-                render(exe, path, flags, [*frames, "--spp", "4", *extra, *pixel])
+                same_renderer(reference, render(exe, path, flags, [*frames, "--spp", "4", *extra, *pixel]))
                 image = exr.read(path)
                 e = compressed(image) - ref
                 b = blur3(e)

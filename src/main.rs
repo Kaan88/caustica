@@ -147,6 +147,8 @@ struct App {
     /// encoder thread can lag a frame or two); `held` this frame.
     hold_frames: u32,
     held: bool,
+    /// Self-test: redraws the running export has had, and its frame and samples after the last.
+    export_seen: (u32, (u32, u32)),
     debug: bool,
     /// The Vulkan renderer on Windows (`--vulkan` or Menu → Renderer; Linux has no other).
     vulkan: bool,
@@ -430,6 +432,15 @@ fn material_key(s: &Settings) -> Vec<u8> {
     }
     key
 }
+/// `--d3d12` where there is no D3D12: an error, or the run would render with Vulkan under
+/// D3D12's name.
+fn d3d12_exists(windows: bool) -> Result<()> {
+    anyhow::ensure!(
+        windows,
+        "--d3d12: D3D12 exists on Windows only; this build renders with Vulkan (--vulkan, or no switch)"
+    );
+    Ok(())
+}
 impl App {
     fn new() -> Result<Self> {
         let mut s = Settings::default();
@@ -662,7 +673,10 @@ impl App {
                 "--debug" => debug = true,
                 "--vulkan" => vulkan = true,
                 // Overrides Menu → Renderer for one run.
-                "--d3d12" => d3d12 = true,
+                "--d3d12" => {
+                    d3d12_exists(cfg!(windows))?;
+                    d3d12 = true
+                }
                 "--headless" => hidden = true,
                 // Debug: update from a local file or URL, without publishing a release.
                 "--update-from" => {
@@ -831,33 +845,17 @@ impl App {
             s = reference::at_time(&s, t);
             s.validate()?;
         }
-        // A hidden software view waits for the finished render, which a scene that keeps moving
-        // never reaches: it renders the scene frozen, as `--reference` does.
-        if cpu_view && hidden && !orbit_test && !self_test && time.is_none() {
-            s = reference::at_time(&s, 0.);
-            s.validate()?;
-        }
         let walking = walk_cli.then(|| walk::Walk::enter(&mut s));
         if let Some(spp) = reference {
             anyhow::ensure!(spp > 0, "--reference needs at least one sample");
-            // A turntable or timeline export on the CPU, with no device: `--reference` gives
-            // its samples per frame and the window size its frame size.
+            // `--reference` gives an export its samples per frame.
             if let Some(mut t) = turntable_cli.take() {
-                anyhow::ensure!(
-                    capture.is_none(),
-                    "--reference with --turntable writes no --capture"
-                );
                 anyhow::ensure!(
                     reference_time.is_none(),
                     "--reference-time renders one frame, not a --turntable"
                 );
-                [t.width, t.height, t.spp] = [size[0], size[1], spp];
-                [t.pitch, t.distance] = [s.pitch, s.distance];
-                let text =
-                    video::render_cpu(&s, t, &std::sync::atomic::AtomicBool::new(false), &|f| {
-                        println!("REFERENCE_PROGRESS {:.0}%", f * 100.)
-                    })?;
-                println!("TURNTABLE {text}");
+                t.spp = spp;
+                turntable_on_cpu(&s, t, size, capture.as_deref())?;
                 std::process::exit(0);
             }
             let path = capture.context("--reference needs --capture out.exr|out.png")?;
@@ -876,8 +874,8 @@ impl App {
             std::process::exit(0);
         }
         anyhow::ensure!(frames != Some(0), "--frames must be positive");
-        if turntable_cli.is_some() && frames.is_none() {
-            frames = Some(4);
+        if turntable_cli.is_some() {
+            frames = Some(turntable_run(frames)?);
         }
         anyhow::ensure!(
             !hidden || frames.is_some() || script_path.is_some(),
@@ -888,6 +886,10 @@ impl App {
             script_path.is_none() || (frames.is_none() && capture.is_none() && !self_test),
             "--script replaces --frames, --capture and --self-test (use frames() and capture())"
         );
+        if cpu_view && let Some(t) = turntable_cli.take() {
+            turntable_on_cpu(&s, t, size, capture.as_deref())?;
+            std::process::exit(0);
+        }
         let script = script_path.map(script::Script::start).transpose()?;
         let egui = egui::Context::default();
         ui::theme(&egui);
@@ -926,6 +928,7 @@ impl App {
             capture_ui,
             self_test,
             hold_frames: 0,
+            export_seen: Default::default(),
             held: false,
             debug,
             vulkan,
@@ -1209,15 +1212,17 @@ impl App {
         }
         // An export check waits (up to 600 frames) instead of failing on timing.
         self.held = self.self_test
-            && matches!(self.rendered, 145 | 149 | 276)
             && self.export.is_some()
-            && self.hold_frames < 600;
+            && self.hold_frames < 600
+            && (matches!(self.rendered, 145 | 149 | 276)
+                || self.rendered == 277 && self.export_seen.0 < 4);
         self.hold_frames += self.held as u32;
         // A hidden run of the software view captures the finished render, not the first pass.
         if self.hidden
             && self.cpu_view
             && !self.self_test
             && !self.orbit_test
+            && !self.drag_test
             && self.frames.is_some()
             && self.cpu_reference.as_ref().is_none_or(|l| l.busy())
         {
@@ -1398,10 +1403,15 @@ impl App {
         frame.add_flashlight();
         // Walk mode's body (avatar.rs), after the scene's own objects: indices of
         // everything the user can select stay put, and exports render `self.settings` without it.
-        if let Some(w) = &self.walking
-            && self.export.is_none()
-        {
-            avatar::add(&mut frame, &w.stance(&self.settings));
+        if let Some(w) = &self.walking {
+            if self.export.is_none() {
+                avatar::add(&mut frame, &w.stance(&self.settings));
+            } else {
+                // The export took the body out of the GPU's scene: the first frame after it
+                // builds the scene again.
+                self.geom_key.clear();
+                self.checked = None;
+            }
         }
         let g = self.gpu.as_mut().unwrap();
         let s = &frame;
@@ -1677,6 +1687,8 @@ impl App {
                 self.ui.video_preview = None;
                 let out = job.options.output();
                 let text = unsafe { job.finish(g, s, true)? };
+                // This redraw still draws a pass without the walk avatar.
+                self.actions.reset = true;
                 println!("EXPORT {text}");
                 self.ui.export_ended(&out, "cancelled", false);
                 self.ui.toast_file(text, out);
@@ -2182,7 +2194,7 @@ impl App {
             o.jpeg_quality = self.ui.jpeg_quality;
             self.ui.video_pending = Some(o);
         }
-        let cli_turntable = if self.rendered == 2 {
+        let cli_turntable = if self.rendered == TURNTABLE_AT {
             self.turntable_cli.take()
         } else {
             None
@@ -2191,7 +2203,8 @@ impl App {
             if t.width == 0 {
                 [t.width, t.height] = [g.width, g.height];
             }
-            let text = unsafe { video::render(g, s, t)? };
+            [t.pitch, t.distance] = [s.pitch, s.distance];
+            let text = unsafe { video::render(g, s, &self.settings, t)? };
             println!("TURNTABLE {text}");
             self.ui.toast(text);
         }
@@ -2243,7 +2256,7 @@ impl App {
             if let Some(live) = &self.cpu_reference {
                 live.set_paused(true);
             }
-            self.cpu_export = Some(video::CpuExport::start(s, options));
+            self.cpu_export = Some(video::CpuExport::start(&self.settings, options));
         }
         if let Some(options) = self.ui.video_pending.take() {
             // The view as it is now, read before the output takes the export's size: the
@@ -2252,7 +2265,7 @@ impl App {
             let before = unsafe { g.read_rgba8(10) }
                 .ok()
                 .map(|rgba| video::preview(&rgba, g.width, g.height));
-            match unsafe { video::Job::start(g, s, options) } {
+            match unsafe { video::Job::start(g, s, &self.settings, options) } {
                 Ok(mut job) => {
                     // Input is ignored while it runs, so nothing may stay held.
                     self.drag = None;
@@ -2440,12 +2453,20 @@ impl App {
             let backend = if g.is_vulkan() { "vulkan" } else { "d3d12" };
             #[cfg(not(windows))]
             let backend = "vulkan";
+            // `backend` displayed the picture; `tracer` made it. They differ in the software view,
+            // which a device that can't trace (or CAUSTICA_NO_RT=1) falls back to; its picture
+            // comes at the output size, so what the GPU's RR or upscaler did is not in it.
+            let upscaler = if self.cpu_view {
+                "none"
+            } else {
+                g.upscaled(&self.settings)
+            };
             println!(
-                "RENDER_OK frames={} samples={} gpu_ms={:.3} rr={} size={}x{} gpu_ms_mean={:.3} frame_ms_mean={:.3} fence_wait_ms_mean={:.3} trace_ms_mean={:.3} reconstruct_ms_mean={:.3} display_ms_mean={:.3} ui_ms_mean={:.3} backend={} {}",
+                "RENDER_OK frames={} samples={} gpu_ms={:.3} rr={} size={}x{} gpu_ms_mean={:.3} frame_ms_mean={:.3} fence_wait_ms_mean={:.3} trace_ms_mean={:.3} reconstruct_ms_mean={:.3} display_ms_mean={:.3} ui_ms_mean={:.3} backend={} tracer={} upscaler={} {}",
                 self.rendered,
                 g.samples,
                 g.gpu_ms,
-                g.rr_active,
+                g.rr_active && !self.cpu_view,
                 g.width,
                 g.height,
                 mean_gpu_ms,
@@ -2456,11 +2477,55 @@ impl App {
                 pass_mean[2],
                 pass_mean[3],
                 backend,
+                if self.cpu_view { "cpu" } else { "gpu" },
+                upscaler,
                 reference::display::render_ok_meter(&self.settings, g.metered)
             );
             event_loop.exit();
         }
     }
+}
+/// Frames rendered before a `--turntable` export starts (the frame after them runs it).
+const TURNTABLE_AT: u32 = 2;
+/// The frame limit of a `--turntable` run: the one given, or enough for the export. A shorter run
+/// would end before the export and still report success.
+fn turntable_run(frames: Option<u32>) -> Result<u32> {
+    let frames = frames.unwrap_or(TURNTABLE_AT + 2);
+    anyhow::ensure!(
+        frames > TURNTABLE_AT,
+        "--turntable needs --frames {} or more, or no --frames",
+        TURNTABLE_AT + 1
+    );
+    Ok(frames)
+}
+/// `--turntable` on the CPU renderer (`--reference`, `--cpu`, or a device that can't ray trace):
+/// from the user's settings, still moving, and before anything renders the viewport. `size` is the
+/// window's.
+fn turntable_on_cpu(
+    s: &Settings,
+    mut t: video::Options,
+    size: [u32; 2],
+    capture: Option<&std::path::Path>,
+) -> Result<()> {
+    anyhow::ensure!(
+        capture.is_none(),
+        "a --turntable on the CPU writes no --capture"
+    );
+    if t.width == 0 {
+        [t.width, t.height] = size;
+    }
+    [t.pitch, t.distance] = [s.pitch, s.distance];
+    let text = video::render_cpu(s, t, &std::sync::atomic::AtomicBool::new(false), &|f| {
+        println!("REFERENCE_PROGRESS {:.0}%", f * 100.)
+    })?;
+    println!("TURNTABLE {text}");
+    Ok(())
+}
+/// What a hidden run renders in the software view instead of `s`: the scene at t = 0, frozen as
+/// `--reference` freezes it. Such a run waits for the finished render, which a scene that keeps
+/// moving would restart on every redraw. `test`: a run that moves it on purpose.
+fn frozen_for_cpu_view(s: &Settings, cpu_view: bool, hidden: bool, test: bool) -> Option<Settings> {
+    (cpu_view && hidden && !test).then(|| reference::at_time(s, 0.))
 }
 /// A slider that only clamps what the user drags. egui's default clamps the stored value
 /// whenever the slider is drawn, which would silently rewrite valid values loaded from a file
@@ -2786,6 +2851,21 @@ impl ApplicationHandler for App {
             // --require-rr need it from the first frame.
             if self.hidden || self.self_test || self.require_rr {
                 gpu.wait_ngx();
+            }
+            // Only now is it known that there is no GPU to export on.
+            if self.cpu_view
+                && let Some(t) = self.turntable_cli.take()
+            {
+                turntable_on_cpu(&self.settings, t, self.size, self.capture.as_deref())?;
+                event_loop.exit();
+                return Ok(());
+            }
+            let test = self.orbit_test || self.self_test;
+            if let Some(mut s) =
+                frozen_for_cpu_view(&self.settings, self.cpu_view, self.hidden, test)
+            {
+                s.validate()?;
+                self.settings = s;
             }
             startup("gpu");
             self.hwnd = hwnd;
@@ -3784,6 +3864,76 @@ fn run() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn d3d12_is_refused_where_there_is_none() {
+        assert!(super::d3d12_exists(true).is_ok());
+        let e = super::d3d12_exists(false).unwrap_err().to_string();
+        assert!(e.contains("--d3d12") && e.contains("--vulkan"), "{e}");
+    }
+
+    /// Two frames used to end before the export and report success.
+    #[test]
+    fn a_turntable_needs_frames_enough_to_run() {
+        assert_eq!(super::turntable_run(None).unwrap(), 4);
+        assert_eq!(super::turntable_run(Some(3)).unwrap(), 3);
+        for frames in [1, 2] {
+            let e = super::turntable_run(Some(frames)).unwrap_err().to_string();
+            assert!(e.contains("--frames 3"), "{e}");
+        }
+    }
+    /// The software view waits for a finished render, which these three used to restart on every
+    /// redraw when only the device's lack of ray tracing had chosen it.
+    #[test]
+    fn a_hidden_software_view_renders_a_scene_that_stands_still() {
+        use super::{Settings, frozen_for_cpu_view};
+        let mut keyed = Settings::default();
+        keyed.animation.script = "set(\"yaw\", t);".into();
+        let rotating = Settings {
+            rotate: true,
+            ..Settings::default()
+        };
+        let mut simulated = Settings::default();
+        simulated.physics.enabled = true;
+        for s in [&keyed, &rotating, &simulated] {
+            let still = frozen_for_cpu_view(s, true, true, false).expect("frozen");
+            assert!(!still.rotate && !still.physics.enabled && still.animation.is_empty());
+            // The GPU's view, a window and the tests that move the scene keep it as it is.
+            for (cpu_view, hidden, test) in [
+                (false, true, false),
+                (true, false, false),
+                (true, true, true),
+            ] {
+                assert!(frozen_for_cpu_view(s, cpu_view, hidden, test).is_none());
+            }
+        }
+    }
+    /// A keyed scene exports its timeline (the frozen one has no keys to follow), at the window's
+    /// size unless the options say another.
+    #[test]
+    fn a_turntable_on_the_cpu_gets_the_moving_scene() {
+        use super::{Settings, reference, turntable_on_cpu, video};
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-cpu-turntable");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = Settings::default();
+        s.preset(0);
+        s.animation.script = "set(\"yaw\", t);".into();
+        [s.animation.length, s.animation.shutter] = [0.1, 0.];
+        s.animation.fps = 20;
+        let mut o = video::Options::turntable(&s, [0, 0], 1, 1, dir.join("a.png"));
+        o.format = video::Format::Png;
+        o.timeline = true;
+        turntable_on_cpu(&s, o.clone(), [24, 16], None).unwrap();
+        for i in 1..=2 {
+            let file = dir.join(format!("a/{i:05}.png"));
+            assert_eq!(image::image_dimensions(file).unwrap(), (24, 16));
+        }
+        let e = turntable_on_cpu(&reference::at_time(&s, 0.), o.clone(), [24, 16], None);
+        assert!(e.unwrap_err().to_string().contains("no keyframes"));
+        let e = turntable_on_cpu(&s, o, [24, 16], Some(&dir.join("b.png")));
+        assert!(e.unwrap_err().to_string().contains("--capture"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     #[test]
     fn a_pick_opens_the_selections_tab_and_leaves_render_look_and_export() {
         use super::ui::{Selection as S, Tab};

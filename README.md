@@ -61,7 +61,7 @@ From the repo root:
 powershell -NoProfile -ExecutionPolicy Bypass -File tools/verify.ps1
 ```
 
-**Renderer:** Menu → Renderer picks D3D12 or Vulkan for the next start (saved with the preferences; *Restart now* relaunches with the same command line). If Vulkan was chosen there and can't start, the app falls back to D3D12 and the menu says why. `--vulkan` and `--d3d12` override the choice for one run; headless runs and `--self-test` use only the switches. Linux always uses Vulkan.
+**Renderer:** Menu → Renderer picks D3D12 or Vulkan for the next start (saved with the preferences; *Restart now* relaunches with the same command line). If Vulkan was chosen there and can't start, the app falls back to D3D12 and the menu says why. `--vulkan` and `--d3d12` override the choice for one run; headless runs and `--self-test` use only the switches. Linux always uses Vulkan, and `--d3d12` is an error there.
 
 
 The feature tour, the controls, the switches and measurement notes, developer tools and the implementation map are in [docs/features.md](docs/features.md).

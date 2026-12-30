@@ -1117,6 +1117,7 @@ impl Gpu {
                     .write(&self.constants, 0, bytemuck::bytes_of(&c))?;
                 None
             };
+            self.st.upscaled_by = sr;
             if path_request.is_some() && self.device.ray_tracing {
                 // Writes only the path records, so it may run before this frame's trace.
                 self.dispatch("trace_paths", 0, [1, 1, 1]);
@@ -1143,6 +1144,10 @@ impl Gpu {
             if n > 0 {
                 if self.st.rr_active {
                     self.run_rr(s, &c, jitter, reset, dt, view, proj);
+                    if !self.st.rr_active {
+                        // It failed, so texture 14 holds no picture of this frame.
+                        c.scene_info[3] &= !2;
+                    }
                 }
                 self.reset_pending = false;
                 self.previous_vp = vp;
