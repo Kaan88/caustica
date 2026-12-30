@@ -25,8 +25,8 @@ try {
         # Release is a GUI-subsystem executable. Explicitly wait and inspect its exit code.
         $stdout=Join-Path $projectRoot "captures/$runName.stdout.txt"
         $stderr=Join-Path $projectRoot "captures/$runName.stderr.txt"
-        # Wait for the renderer itself, not -Wait's whole process tree: NVIDIA's NGX runtime starts
-        # nvngx_update.exe children that outlive the app by minutes.
+        # Wait for the renderer itself, not -Wait's whole process tree: before 2026-12-30 NVIDIA's
+        # nvngx_update.exe children outlived the app (now they end with it: src/platform.rs).
         if ($Backend) {$options = @("--$Backend") + $options}
         $process=Start-Process -FilePath $exe -ArgumentList $options -PassThru -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr
         $null=$process.Handle # keeps the exit code readable after exit

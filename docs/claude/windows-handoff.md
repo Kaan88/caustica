@@ -159,7 +159,7 @@ Each frame on D3D12 now gets a new compute pass, a readback, and in-place scalin
 ## NGX updater pile-up (found 2026-11-11, fixed 2026-12-30)
 **Cause.** Each DLSS init starts about ten `nvngx_update.exe -api update -feature dlss|dlssd -bootstrap` (from `DriverStore\FileRepository\nv_dispi.inf_*`), direct children of `caustica.exe`. They end one after another, about a second each, so a run shorter than about ten seconds leaves the rest behind and back-to-back runs add up: 2963 after a day of headless runs on 2026-11-11, about 2,500 on 2026-12-10. The SDK headers have no switch for it.
 
-**Fix.** `platform::contain_children` puts the app in a job object that ends its children when it exits or is killed. What must outlive the app (browser, Explorer, the setup, a restart) starts through `platform::spawn_detached`; any new such process must too.
+**Fix.** `platform::contain_children` puts the app in a job object that ends its children when it exits or is killed. What must outlive the app (browser, Explorer, the setup, a restart) starts through `platform::spawn_detached`; any new such process must too. Accepted: when the app is killed or crashes during a video export, ffmpeg ends with it and leaves an unfinished MP4 (before, it could finish a shorter one).
 
 **Measured** 2026-12-30, RTX 4070 Ti SUPER, driver 621.47, 16-frame headless runs with RR, updaters left at the app's exit:
 
@@ -174,6 +174,7 @@ Runs of 10 s or more left none in either build; the first runs of a new exe took
 - Why thousands stayed on 2026-11-11 and 2026-12-10: the leftovers seen here all ended by themselves, so either the queue only grew faster than it emptied, or some hang.
 - Whether ending an updater early ever leaves a half-written DLSS model; nothing of the sort was seen.
 - Not tried in the real app: a browser link, "show in folder", Menu → Restart, the self-update and the setup. Only the launch function they share is tested, with a harmless child.
+- Check by hand: in a file dialog of the app, right-click a file and choose Open or Edit, then close the app. The program started there may be in the job and end with the app.
 - Builds from before the fix still pile up. After heavy runs with one: `Get-Process nvngx_update | Stop-Process -Force`.
 
 ## The Windows release

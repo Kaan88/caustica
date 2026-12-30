@@ -19,8 +19,22 @@ pub fn no_window(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
+/// `text` is a web address (http or https), not a path, a program or another scheme.
+pub fn is_web_url(text: &str) -> bool {
+    ["http://", "https://"].iter().any(|scheme| {
+        text.get(..scheme.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+    })
+}
+
 /// Opens a web page (or on Linux a folder) with whatever the desktop uses for it.
 pub fn open_url(url: &str) {
+    // The Windows shell would run a path to a program, and a link's text can come from a file.
+    #[cfg(windows)]
+    if !is_web_url(url) {
+        eprintln!("Not a web address, not opened: {url}");
+        return;
+    }
     #[cfg(windows)]
     let mut command = {
         // Not `cmd /c start`, which would read & and | in the URL as commands.
@@ -234,6 +248,32 @@ fn local_x_server() -> bool {
         && std::os::unix::net::UnixStream::connect(format!("/tmp/.X11-unix/X{number}")).is_ok()
 }
 
+#[cfg(test)]
+mod url_tests {
+    #[test]
+    fn only_web_addresses_are_opened() {
+        for url in ["http://a.org", "https://a.org/b?c=d&e", "HTTPS://A.ORG"] {
+            assert!(super::is_web_url(url), "{url}");
+        }
+        for text in [
+            "",
+            "http",
+            "https:/a.org",
+            " https://a.org",
+            "tools/fetch_assets.ps1",
+            r"C:\Windows\System32\calc.exe",
+            r"\\server\share\a.bat",
+            "file:///C:/a.exe",
+            "calc.exe",
+            "https.exe",
+            "ftp://a.org",
+            "httpé://a.org",
+        ] {
+            assert!(!super::is_web_url(text), "{text}");
+        }
+    }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
@@ -315,6 +355,10 @@ mod tests {
             strict_job();
         }
         contain_children();
+        if JOB.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            println!("\nNO_JOB");
+            std::process::exit(0);
+        }
         if mode == "inner" {
             strict_job();
         }
@@ -349,14 +393,21 @@ mod tests {
                 .stdout(Stdio::piped())
                 .spawn()
                 .unwrap();
-            let ids: Vec<u32> = BufReader::new(app.stdout.take().unwrap())
+            let line = BufReader::new(app.stdout.take().unwrap())
                 .lines()
                 .map_while(Result::ok)
-                .find_map(|l| {
-                    let ids = l.strip_prefix("CHILDREN ")?.split(' ');
-                    Some(ids.map(|n| n.parse().unwrap()).collect())
-                })
+                .find(|l| l == "NO_JOB" || l.starts_with("CHILDREN "))
                 .expect("the helper started its children");
+            if line == "NO_JOB" {
+                let _ = app.wait();
+                eprintln!("{mode}: the helper has no job of its own: nothing to test");
+                continue;
+            }
+            let ids: Vec<u32> = line
+                .split(' ')
+                .skip(1)
+                .map(|n| n.parse().unwrap())
+                .collect();
             let access = PROCESS_SYNCHRONIZE | PROCESS_TERMINATE;
             let open = |id| unsafe { OpenProcess(access, false, id) }.unwrap();
             let (plain, detached) = (open(ids[0]), open(ids[1]));

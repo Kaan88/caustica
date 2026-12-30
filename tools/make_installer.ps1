@@ -68,7 +68,8 @@ Write-Output "Staged $($files.Count) scene files into $dist"
 $thumbs = Join-Path $dist 'thumbnails'
 # caustica.exe is a GUI-subsystem exe: `&` returns at once without waiting, so the check below
 # raced the renders. Wait for that process alone: Start-Process -Wait also waits for every
-# descendant, and each DLSS init leaves the driver's nvngx_update.exe running, so it never returns.
+# descendant, and before 2026-12-30 the driver's nvngx_update.exe children outlived the app, so it
+# never returned (now they end with the app: src/platform.rs).
 $p = Start-Process (Join-Path $dist 'caustica.exe') -ArgumentList '--make-thumbnails', '--thumbnails-out', "`"$thumbs`"" -PassThru
 $null = $p.Handle # keeps the handle open, or ExitCode reads empty after the exit
 $p.WaitForExit()

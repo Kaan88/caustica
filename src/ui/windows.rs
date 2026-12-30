@@ -770,8 +770,12 @@ impl App {
                             if !e.credits.is_empty() && e.credits != e.license.attribution {
                                 note(ui, &format!("Credits: {}", e.credits));
                             }
-                            if !e.license.source.is_empty() {
-                                ui.hyperlink_to(egui::RichText::new(&e.license.source).small(), &e.license.source);
+                            // From the pack's file: a link only when it is a web address.
+                            let source = egui::RichText::new(&e.license.source).small();
+                            if crate::platform::is_web_url(&e.license.source) {
+                                ui.hyperlink_to(source, &e.license.source);
+                            } else if !e.license.source.is_empty() {
+                                ui.label(source);
                             }
                             note(ui, &e.path.display().to_string());
                             ui.add_space(4.);
