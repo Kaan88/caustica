@@ -177,9 +177,9 @@ D3D12 on compute tracers (`CAUSTICA_NO_SER=1`, 3 runs, OMM on / off): sponza 7.8
 **Checks.** `verify.ps1 -Release -Backend vulkan` passes with the validation layer on: 416 unit tests, among them `micromap_declaration` for the patch. The self-test ran 478 frames with every scene file, Sponza and sponza-cloth included, and raised no validation message. Oracle GPU/CPU 0.9996 / 1.0061 / 0.9861. `verify.ps1 -Release` (D3D12) passes too.
 
 
-### Phase 1, image parity: Vulkan matches D3D12 (2026-12-10, scored again 2026-12-30)
+### Phase 1, image parity: Vulkan matches D3D12 except on sponza-cloth (2026-12-10, scored again 2026-12-30)
 
-The tables here were scored again with a fixed test, and every scene was rendered again: the conclusion holds, with one correction (isotropic filtering does not cure sponza-cloth). See "Image parity scored again" below. Vulkan renders every scene file within noise of D3D12, and it passes the oracle wherever D3D12 does. One scene, sponza-cloth, and two texture scenes differ beyond noise. The cause is below our code: from the same images, sampler and gradients, the GPU's mip and anisotropic filtering returns slightly different texels through the two APIs. No renderer change was needed. Release exe, RTX 4070 Ti SUPER, driver 621.14.
+**Open: sponza-cloth, as shipped, is not the same picture on the two renderers.** At 960 x 600 and 1024 spp two blocks at its near curtain read 0.964 and 0.971 (z about -12), and the cause is not known. texture-loft-corner and texture-brick-box show the same effect below the test's limits. Every other scene file is within noise of D3D12, and Vulkan passes the oracle wherever D3D12 does. No renderer change was made. The tables here were scored again with fixed tools, twice, and every scene was rendered again: see "Image parity scored again" below. Release exe, RTX 4070 Ti SUPER, driver 621.14.
 
 **Oracle (GPU against the CPU reference), default list of 8 scenes, 320 x 240, 1024 GPU / 512 CPU spp.** Each integrator runs against the CPU path tracer (`--integrator N`). The Vulkan runs reuse D3D12's CPU captures (`--reuse-cpu`; the CPU reference is deterministic). That switch checked nothing then; all 24 references were right (below).
 
@@ -194,8 +194,8 @@ Photon mapping fails the same five scenes on both renderers, with the same numbe
 **Every scene file (`backend_compare.py --all`), 170 files, 640 x 400, 64 frames x 4 spp:**
 - 166 passed the first time.
 - Three runs crashed while a cargo build ran beside them, and passed on a rerun: kaleidoscope-15 ("LLVM ERROR: out of memory" on D3D12), and beautiful-game and Sponza (a panic on Vulkan, exit 0xC0000409). The panic messages are lost: the tool kept only the last output line ("note: run with `RUST_BACKTRACE=1`…"), and the app writes no crash log. Memory pressure fits the timing but is not shown, so the panics are open in the roadmap. The tool now saves a failed run's output as `<scene>.<backend>.log` and prints its panic line.
-- fairy-lights failed one block (0.946) at 256 spp. At 2048 spp it passes (ratio 1.0000, z -0.61). The default list's old z 6.7 at 960 x 600 is noise too: at 4096 spp it is z 2.23.
-- So all 170 pass.
+- fairy-lights failed two blocks at 256 spp: (2, 6) at 0.946 and (0, 5) at 1.021. At 2048 spp it passes (ratio 1.0000, z -0.61). The default list's old z 6.7 at 960 x 600 shrinks too: at 4096 spp it is z 2.23.
+- So 169 pass at these settings, and fairy-lights with more samples. sponza-cloth passes here even without its pin (block 0.987): it fails at 960 x 600.
 
 Some rows pass with little power at 256 spp, so they were rerun at 2048 spp (640 x 400):
 
@@ -208,7 +208,7 @@ Some rows pass with little power at 256 spp, so they were rerun at 2048 spp (640
 | texture-loft-corner | 0.9987 | -12.35 | 0.9935 | passes only on the 0.2 % floor; at mip 0: 0.9999, z -1.00 |
 | texture-brick-box | 0.9997 | -7.17 | 0.9912 | at mip 0: 1.0000, z -1.57 |
 
-**sponza-cloth: texture filtering, not the cloth.** It fails at 960 x 600, 1024 spp: ratio 0.9995 and z -1.02 overall, but the blocks at the near left curtain, seen almost edge-on, read 0.964 and 0.972 (block z about -12). Steps, in order:
+**sponza-cloth: a texture filtering difference, open.** It fails at 960 x 600, 1024 spp: ratio 0.9995 and z -1.02 overall, but the blocks at the near left curtain, seen almost edge-on, read 0.964 and 0.972 (block z about -12). Steps, in order:
 - **The cloth state is the same.** `--time 0` freezes the scene with physics off (`reference::at_time`), so both renderers draw each curtain's rest grid. The variant without the curtains' maps passes (1.0001, worst block 1.0018). At mip 0, both renderers' albedo views match pixel for pixel on the same rays. Neither could hold if the geometry differed.
 - **Not sheen, alpha or micromaps.** With sheen 0 it still fails (worst block 0.951). The fabrics (glTF materials 14-19) are OPAQUE. Micromaps on or off gave identical images (micromap row).
 - **Texture filtering.** The curtains take Sponza's base colour, metal-roughness and normal maps. With `anisotropy=1` (isotropic) the worst block by z reads 0.989, which passed the old test, but it hid a block at 0.971 (z -5.3): the scene fails, so the mip filtering differs too, not only the anisotropic. With `lod0_textures=true` (mip 0) it passes (1.0025). The albedo view (`view=2`, 64 spp, same rays on both) on that curtain:
@@ -225,8 +225,8 @@ Some rows pass with little power at 256 spp, so they were rerun at 2048 spp (640
   - the sampler: linear min, mag and mip, wrap, max anisotropy 16, LOD 0 to unclamped, no bias;
   - the `SampleGrad` gradients from the shared HLSL, with the ray-cone constants from the shared `Constants`.
 
-  What differs is the hardware filter's answer through the two APIs. One unconfirmed candidate is the NVIDIA driver's per-API filtering optimisations (the control panel's trilinear and anisotropic sample optimisations).
-- **The comparison is fixed, not the renderer.** `backend_compare.py` compares sponza-cloth with `--set lod0_textures=true` (its `PINNED` table; `--no-pin` leaves the pins out, for the re-check after a driver update). At 960 x 600, 1024 spp it passes: 0.9997, z -0.90, worst block 1.0025, RMSE 2.21.
+  So the difference arises after them: see "The sponza-cloth test" below for what is left and how to tell.
+- **The pin hides it, it does not solve it.** `backend_compare.py` compares sponza-cloth with `--set lod0_textures=true` (its `PINNED` table), only so that the rest of the scene is still checked; its summary names every pinned scene, and `--no-pin` compares them as shipped. Pinned, at 960 x 600, 1024 spp: 0.9997, z -0.90, worst block 1.0025, RMSE 2.21.
 
 **Default list again (960 x 600, 1024 spp)**, from this exe: every ratio, z, worst block and RMSE equals the first comparison table's, Sponza's 0.9993 / -3.90 included.
 
@@ -243,33 +243,79 @@ A review (2026-11-25) found that the tools could pass a wrong image or file it u
 - **`--d3d12` where there is no D3D12** ends with an error while the arguments are read. Menu > Restart drops both renderer switches as before, so the menu's choice decides.
 - **FSR scored as bicubic.** RENDER_OK says which upscaler made the last frame (`upscaler=`), and `upscale_quality.py` scores a case only when it is the one asked for. The same check found that a Ray Reconstruction that did not start would have been scored as RR there, and timed as RR by `perf_history.py` and `perf_baseline.ps1`; they now leave it out. `motion_error.py` and `rr_stability.py` refuse a run on another renderer than asked for, and a cached reference another renderer made is refused.
 
+A second review the same day found cases still open. Fixed:
+- **`oracle.test`** skipped a block that was dark in the reference alone, passed an all-black image, and let ten huge pixels shared by both images hide everything else (32-bit sums, and a dark level taken from the plain mean). It now computes in 64 bits, skips a block only when both images are dark there, takes the dark level from a mean without the brightest 1 %, and fails an all-black image. The limits are the same. What it can't see stays: a difference in a few pixels only, which looks like noise.
+- **Tools that still took any run:** `verify.ps1`, `native_aa.py`, `integrator_sweep.py` and `perf_baseline.ps1` now refuse a run that failed, that the CPU traced or that another renderer made. A cached reference without a record of its renderer is refused.
+- **Left-over files:** each image is written under another name and takes its own only when the run is accepted; old export frames are removed first; every run has a time limit.
+- **RENDER_OK** said `upscaler=none` for Ray Reconstruction at 100 %, and described the GPU's RR in the software view. When an RR evaluation failed, the display pass of that frame still showed RR's texture, on both renderers.
+- **`--turntable`** ran on the GPU even in the software view (on a display-only GPU it never ended), and with `--frames` 1 or 2 it exported nothing and reported success. The software view now exports on the CPU, and fewer than 3 frames is an error.
+
 The review fixes begun on 2026-12-10 were finished along with it. `--reuse-cpu` compares hashes of the exe, the scene file and the capture itself. A failed run shows its panic message (Rust prints it on the line after "panicked at", which the first version cut off), and a run past its time limit keeps its output. Every run's log is kept, not only a failed one's. `tools/test_compare.py` holds the tests.
 
 ### Image parity scored again (2026-12-30)
 
 Release exe of this branch on the same RTX 4070 Ti SUPER. No renderer change lies between the two dates: `main`'s commits since touch the updater, links and the installer, and this branch's touch what RENDER_OK prints. The driver did change, on 2026-12-16, from 621.14 to 621.47, so this is also the re-check after a driver update: the filtering difference is unchanged, and so is Ray Reconstruction's still-camera gap (3.79 against 3.44).
 
-- **The saved captures, fixed test, nothing rendered:** 170 pairs from `--all`, the default list, the 2048 spp reruns and the 48 oracle images get the verdict they had. One other image does not: sponza-cloth with isotropic filtering (above).
+- **The saved captures, fixed test, nothing rendered:** 170 pairs from `--all`, the default list, the 2048 spp reruns and the 48 oracle images get the verdict they had. One other image does not: sponza-cloth with isotropic filtering (above). After the second review every saved pair of both dates was scored once more: no verdict changed, and none depends on which image is the reference. Tables, timings and the bitwise comparisons: `captures/parity-2026-12-30/tables/` (`summary.txt` first; `rescore2.py` makes them; captures are not in the repo).
 - **They were the right images.** All 170 scenes were rendered again on both renderers, now with logs, each `tracer=gpu`. 328 of the 340 images are bit-identical to 2026-12-10 across the driver change, so those Vulkan images came from the GPU too. The other twelve: eight differ by float rounding (under 4e-6); `dark-side` (two) is spectral photon mapping in fog, which differs as much between two runs of one exe; sponza-cloth's two had been rendered without the pin and are bit-identical to a run with `--no-pin`.
 - **The CPU references were the right ones.** `--reuse-cpu` checked nothing on 2026-12-10, but each reference was written in the same pass as the D3D12 image it judged, and all 24 are bit-identical to fresh ones.
 
 | | scenes | pass | fail |
 |---|---|---|---|
-| every scene file, 640 x 400, 256 spp | 170 | 169 | fairy-lights |
+| every scene file, 640 x 400, 256 spp, sponza-cloth pinned | 170 | 169 | fairy-lights |
+| sponza-cloth as shipped, 960 x 600, 1024 spp | 1 | 0 | **sponza-cloth, open** |
 | default list, 960 x 600, 1024 spp | 12 | 12 | |
 | oracle, path tracer / BDPT / photon mapping, D3D12 | 8 / 8 / 8 | 8 / 8 / 3 | the five photon scenes above |
 | oracle, the same on Vulkan | 8 / 8 / 8 | 8 / 8 / 3 | the same five |
 
 Each failure:
-- **fairy-lights is noise.** The failing block (2, 6) goes to 1 with samples: 0.946 at 256 spp, 0.983 at 2048 (passes), 0.999 at 8192.
-- **sponza-cloth without its pin is the filtering difference.** Shipped settings at 960 x 600, 1024 spp: block 0.964, z -12.4. Isotropic: 0.971 at 1024 spp and 0.975 at 4096, so it does not shrink. At mip 0 it passes at both (0.9991 at 4096). The pin stays, and it is the only one.
-- **The five photon scenes are photon mapping's own bias.** Against the CPU's photon mapping instead of its path tracer, their means agree (0.9998 to 1.0021 on both renderers), and D3D12 against Vulkan passes on all 24 oracle images.
+- **fairy-lights' two blocks shrink with samples, as noise does:**
+
+  | block | 256 spp | 2048 spp | 8192 spp |
+  |---|---|---|---|
+  | (2, 6) | 0.946, z -6.9 | 0.983, z -7.2 | 0.999, z -0.9 |
+  | (0, 5) | 1.021, z 5.4 | 1.003, z 2.1 | 1.001, z 1.4 |
+
+  At 2048 spp block (2, 6) passes on the 2 % limit alone. At 8192 the largest is another one, (4, 4), at 0.997 with z -8.0. The scene uses ReSTIR, whose neighbouring pixels share samples, so z overstates; whether 0.3 % is real is not settled (roadmap "GPU ReSTIR small excess").
+- **sponza-cloth without its pin is the open filtering difference.** Shipped settings at 960 x 600, 1024 spp: block (5, 0) 0.964, z -12.4, and (6, 0) 0.971. Isotropic: 0.971 at 1024 spp and 0.975 at 4096, so it does not shrink. At mip 0 it passes at both (0.9991 at 4096). It is the only pinned scene.
+- **The five photon scenes fail against the path tracer on both renderers alike,** and D3D12 against Vulkan passes on all 24 oracle images. Against the CPU's photon mapping their means agree (0.9998 to 1.0021 on both), but at 512 spp only aquarium and white-furnace pass: mirror-room (0.980, 0.976), nighthawks (1.068) and shape-material-matrix (0.959) each have blocks off, on both renderers. At 2048 spp, rendered on D3D12 only, mirror-room and nighthawks pass and shape-material-matrix does not.
 
 **Rows with little power.** Ten scenes at 256 spp had a mean more than 1 % or a block more than 10 % off and still passed on their noise. All pass at 2048 spp, and six of them, rendered further, at 16,384, where the means close in on 1 (hdri-sunrise-glass 1.093, 1.030, 0.995). As a second look, the same test on compressed luminance l/(1+l), where fireflies weigh little, leaves two of the 170 off at 256 spp: fairy-lights, and texture-loft-corner's known filtering shift (0.9977).
 
-**Open, not Vulkan's:** in shape-material-matrix the bottom right block (7, 7) is darker on the GPU than on the CPU with photon mapping on both sides (0.959 at 512 spp, 0.967 at 2048, so not noise), alike on both renderers. BDPT shows it against the path tracer (0.982).
+**Open, not Vulkan's:** in shape-material-matrix the bottom right block (7, 7) is darker on the GPU than on the CPU with photon mapping on both sides (D3D12 0.9592 and Vulkan 0.9599 at 512 spp; 0.9674 at 2048 on D3D12, where Vulkan was not rendered). BDPT shows it against the path tracer (0.982).
 
-**Checks (2026-12-30).** `verify.ps1 -Release` passes on D3D12 (oracle 0.9993 / 1.0027 / 0.9816) and on Vulkan with the validation layer on (1.4.363, no messages; 0.9996 / 1.0061 / 0.9861): 423 unit tests and 478 self-test frames each. `verify.ps1` relinked the exe after the scoring; 52 scenes rendered with the final one are the same images (veach-ajar by float rounding). `upscale_quality.py` gives the 2026-12-10 tables again, with FSR on Vulkan reported as "asked for fsr, vulkan ran bicubic", and `rr_stability.py` passes on both (0.00695 and 0.00700). With `CAUSTICA_NO_RT=1`, `backend_compare.py` and `oracle.py` refuse the run; `motion_error.py` and `rr_stability.py` stop with the app's own error and leave no image or result.
+**Checks (2026-12-30).** `verify.ps1 -Release` passes on D3D12 (oracle 0.9993 / 1.0027 / 0.9816) and on Vulkan with the validation layer on (1.4.363, no messages; 0.9996 / 1.0061 / 0.9861): 423 unit tests and 478 self-test frames each. `verify.ps1` relinked the exe after the scoring; of 52 scenes rendered with the final one on both renderers, 51 are bit-identical and veach-ajar differs by float rounding (`tables/relink-52-scenes-bitwise.txt`). `upscale_quality.py` gives the 2026-12-10 tables again, with FSR on Vulkan reported as "asked for fsr, vulkan ran bicubic", and `rr_stability.py` passes on both (0.00695 and 0.00700). With `CAUSTICA_NO_RT=1`, `backend_compare.py` and `oracle.py` refuse the run; `motion_error.py` and `rr_stability.py` stop with the app's own error and leave no image or result.
+
+**Timing, an open question for phase 2.** These runs are one each, raw accumulation, not the phase 2 gate, but two scenes stand out. GPU ms per frame, D3D12 against Vulkan: fairy-lights 25.45 / 2.58 at 640 x 400 and 53.56 / 5.14 at 960 x 600; kusama-infinity-room 37.70 / 3.05 at 640 x 400. On 2026-11-17 fairy-lights took D3D12 16.48 ms at 960 x 600, so D3D12 became about three times slower there while Vulkan stayed. Not traced. ReSTIR alone does not explain it: fairy-lights uses it, kusama-infinity-room does not. All timings: `tables/timings-all.txt`.
+
+**The sponza-cloth test (to run).** Two things could make the same inputs give other texels: DXC's output for the filtering code, or the driver and the filter hardware behind it.
+- *Read, 2026-12-30:* the compiled `trace_maps_lean` (DXIL, and SPIR-V of the same build) does the same operations in the same order from the footprint to the sample: one `sampleGrad` / `OpImageSampleExplicitLod ... Grad` per map, six in each, ddx the short axis and ddy the long one, no offset, no LOD clamp, no bias, no relaxed precision. The SER library's samples have the same form. So DXC does not ask for something else on one side. Reading can't show what the driver makes of it, nor that the numbers going in are equal at run time.
+- *Test:* in a scratch copy, replace the `SampleGrad` line of `sample_map_lod` (`shaders/pathtrace.hlsl`) and build once per variant; both variants compile for DXIL and SPIR-V. Then `backend_compare.py --scenes sponza-cloth --no-pin` (960 x 600, 1024 spp), and look at blocks (5, 0), (5, 1) and (6, 0). Beside them the unchanged shader with `--set anisotropy=1` (0.971 so far), and with `CAUSTICA_NO_SER=1`, so that D3D12 runs the same compute form as Vulkan.
+
+```hlsl
+    uint i=slot-1,w,h,mips;maps[NonUniformResourceIndex(i)].GetDimensions(0,w,h,mips);
+    float lod=clamp(log2(max(length(f.major*float2(w,h)),length(f.minor*float2(w,h)))),0,mips-1);
+#if FILTER_TEST==1 // the shader picks the mip, the sampler filters
+    return maps[NonUniformResourceIndex(i)].SampleLevel(map_sampler,uv,lod);
+#else // the shader does it all: eight texel loads, no sampler
+    float4 sum=0;
+    for(uint k=0;k<8;k++){
+        uint m=min(uint(lod)+(k>>2),mips-1);int2 d=max(int2(w,h)>>m,1);float2 q=uv*d-0.5,r=q-floor(q);
+        int2 at=int2(floor(q))+int2(k&1,(k>>1)&1);at=((at%d)+d)%d;
+        float3 g=float3((k&1)!=0?r.x:1-r.x,(k&2)!=0?r.y:1-r.y,(k&4)!=0?frac(lod):1-frac(lod));
+        sum+=maps[NonUniformResourceIndex(i)].Load(int3(at,m))*(g.x*g.y*g.z);
+    }
+    return sum;
+#endif
+```
+
+| loads only (2) | `SampleLevel` (1) | means |
+|---|---|---|
+| agree | agree | the driver turns the same gradients into another mip or footprint per API: below our code |
+| agree | differ | the filter blends two mips differently per API at the same LOD (the control panel's trilinear optimisation is the candidate; its switch would confirm it) |
+| differ | either | not the sampler: the footprint's numbers or the mip data differ at run time, so it is ours to find |
+
+If `CAUSTICA_NO_SER=1` alone makes the scene pass, the SER tracer is the cause, not the API.
 
 **Not run on Linux:** the exe (the CI machine's disk had 2.6 GiB free). `--d3d12`'s refusal is covered there by a unit test only, and that `--vulkan` and no switch still start is read from the code. The tools' time limit was tested on Linux.
 
@@ -292,4 +338,4 @@ Each failure:
 | blackbody-forge (spectral) | 0.9999 | -0.87 | 0.9982 | 0.94 | 3.68 / 3.60 | 4.17 / 4.09 |
 | hdri-noon-spheres | 0.9996 | -0.32 | 1.0000 | 10.31 | 1.74 / 1.67 | 8.40 / 8.32 |
 
-fairy-lights' z 6.7 passes only through the 0.2 % floor (ratio 1.0005); at 4096 spp it is z 2.23, so it was noise ("Phase 1, image parity"). Read as leads for phase 2: Vulkan is slower on Sponza (+46 %), veach-ajar BDPT (+42 %), the HDRI scene (4.8x) and the spectral scene (+13 %), and faster on fairy-lights (3.2x less GPU time, ReSTIR on there by default) and slightly faster on the simple presets. None of these causes is traced yet. The Sponza gap is not the opacity micromaps, which were missing on Vulkan then: with them it stays about 47 % (the opacity micromap row above).
+fairy-lights' z 6.7 passes only through the 0.2 % floor (ratio 1.0005); at 4096 spp it is z 2.23, so it was noise ("Phase 1, image parity"). Read as leads for phase 2: Vulkan is slower on Sponza (+46 %), veach-ajar BDPT (+42 %), the HDRI scene (4.8x) and the spectral scene (+13 %), and faster on fairy-lights (3.2x less GPU time then, about 10x on 2026-12-30: "Timing" above; ReSTIR on there by default) and slightly faster on the simple presets. None of these causes is traced yet. The Sponza gap is not the opacity micromaps, which were missing on Vulkan then: with them it stays about 47 % (the opacity micromap row above).
