@@ -240,6 +240,8 @@ impl Gpu {
                 if !ngx_ok(code) {
                     self.rr_active = false;
                     self.rr_failed = true;
+                    // Texture 14 holds no picture of this frame: show the native colour.
+                    c.scene_info[3] &= !2;
                     self.rr_status = format!("RR evaluation failed: 0x{code:08x}");
                     eprintln!("{}", self.rr_status);
                 }

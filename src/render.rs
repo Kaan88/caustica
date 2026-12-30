@@ -259,12 +259,13 @@ impl GpuState {
         [white * scale, peak * scale].map(|nits| nits.min(10000.))
     }
     /// What brought the last frame to the output size, for RENDER_OK's `upscaler=`: what ran, not
-    /// what was asked for (an unavailable upscaler falls back to bicubic). `none` at 100 %.
+    /// what was asked for (an unavailable upscaler falls back to bicubic). `none` at 100 %, unless
+    /// RR or an upscaler ran there (DLAA).
     pub fn upscaled(&self, s: &crate::scene::Settings) -> &'static str {
         match self.upscaled_by {
             Some(kind) => kind.key(),
-            None if self.rw >= self.width => "none",
             None if self.rr_active => "rr",
+            None if self.rw >= self.width && self.rh >= self.height => "none",
             None if s.upscaler == Upscaler::Bilinear => Upscaler::Bilinear.key(),
             None => Upscaler::Bicubic.key(),
         }
@@ -956,12 +957,14 @@ mod tests {
     #[test]
     fn upscaled_names_what_ran() {
         use crate::scene::{Settings, Upscaler};
-        let ran = |upscaled_by, rr_active, rw, asked| {
+        let ran_at = |upscaled_by, rr_active, rw, rh, asked| {
             let st = GpuState {
                 upscaled_by,
                 rr_active,
                 rw,
+                rh,
                 width: 100,
+                height: 80,
                 ..Default::default()
             };
             st.upscaled(&Settings {
@@ -969,12 +972,16 @@ mod tests {
                 ..Default::default()
             })
         };
+        let ran = |by, rr, rw: u32, asked| ran_at(by, rr, rw, rw * 4 / 5, asked);
         assert_eq!(ran(None, false, 50, Upscaler::Fsr), "bicubic");
         assert_eq!(ran(Some(Upscaler::Fsr), false, 50, Upscaler::Fsr), "fsr");
         assert_eq!(ran(None, false, 50, Upscaler::Bilinear), "bilinear");
         assert_eq!(ran(None, true, 50, Upscaler::Dlss), "rr");
         assert_eq!(ran(None, false, 100, Upscaler::Fsr), "none");
-        // DLAA: an upscaler at 100 %.
+        // One side short of the output still goes through the filter (post.hlsl `native_upscaled`).
+        assert_eq!(ran_at(None, false, 100, 79, Upscaler::Dlss), "bicubic");
+        // DLAA: RR or an upscaler at 100 %.
+        assert_eq!(ran(None, true, 100, Upscaler::Dlss), "rr");
         assert_eq!(
             ran(Some(Upscaler::Dlss), false, 100, Upscaler::Dlss),
             "dlss"

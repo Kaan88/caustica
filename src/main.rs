@@ -888,8 +888,8 @@ impl App {
             std::process::exit(0);
         }
         anyhow::ensure!(frames != Some(0), "--frames must be positive");
-        if turntable_cli.is_some() && frames.is_none() {
-            frames = Some(4);
+        if turntable_cli.is_some() {
+            frames = Some(turntable_run(frames)?);
         }
         anyhow::ensure!(
             !hidden || frames.is_some() || script_path.is_some(),
@@ -2194,7 +2194,7 @@ impl App {
             o.jpeg_quality = self.ui.jpeg_quality;
             self.ui.video_pending = Some(o);
         }
-        let cli_turntable = if self.rendered == 2 {
+        let cli_turntable = if self.rendered == TURNTABLE_AT {
             self.turntable_cli.take()
         } else {
             None
@@ -2203,7 +2203,13 @@ impl App {
             if t.width == 0 {
                 [t.width, t.height] = [g.width, g.height];
             }
-            let text = unsafe { video::render(g, s, t)? };
+            // The software view exports on the CPU; a display-only GPU would never finish a frame.
+            let text = if self.cpu_view {
+                [t.pitch, t.distance] = [s.pitch, s.distance];
+                video::render_cpu(s, t, &std::sync::atomic::AtomicBool::new(false), &|_| {})?
+            } else {
+                unsafe { video::render(g, s, t)? }
+            };
             println!("TURNTABLE {text}");
             self.ui.toast(text);
         }
@@ -2453,13 +2459,19 @@ impl App {
             #[cfg(not(windows))]
             let backend = "vulkan";
             // `backend` displayed the picture; `tracer` made it. They differ in the software view,
-            // which a device that can't trace (or CAUSTICA_NO_RT=1) falls back to.
+            // which a device that can't trace (or CAUSTICA_NO_RT=1) falls back to; its picture
+            // comes at the output size, so what the GPU's RR or upscaler did is not in it.
+            let upscaler = if self.cpu_view {
+                "none"
+            } else {
+                g.upscaled(&self.settings)
+            };
             println!(
                 "RENDER_OK frames={} samples={} gpu_ms={:.3} rr={} size={}x{} gpu_ms_mean={:.3} frame_ms_mean={:.3} fence_wait_ms_mean={:.3} trace_ms_mean={:.3} reconstruct_ms_mean={:.3} display_ms_mean={:.3} ui_ms_mean={:.3} backend={} tracer={} upscaler={} {}",
                 self.rendered,
                 g.samples,
                 g.gpu_ms,
-                g.rr_active,
+                g.rr_active && !self.cpu_view,
                 g.width,
                 g.height,
                 mean_gpu_ms,
@@ -2471,12 +2483,25 @@ impl App {
                 pass_mean[3],
                 backend,
                 if self.cpu_view { "cpu" } else { "gpu" },
-                g.upscaled(&self.settings),
+                upscaler,
                 reference::display::render_ok_meter(&self.settings, g.metered)
             );
             event_loop.exit();
         }
     }
+}
+/// Frames rendered before a `--turntable` export starts (the frame after them runs it).
+const TURNTABLE_AT: u32 = 2;
+/// The frame limit of a `--turntable` run: the one given, or enough for the export. A shorter run
+/// would end before the export and still report success.
+fn turntable_run(frames: Option<u32>) -> Result<u32> {
+    let frames = frames.unwrap_or(TURNTABLE_AT + 2);
+    anyhow::ensure!(
+        frames > TURNTABLE_AT,
+        "--turntable needs --frames {} or more, or no --frames",
+        TURNTABLE_AT + 1
+    );
+    Ok(frames)
 }
 /// A slider that only clamps what the user drags. egui's default clamps the stored value
 /// whenever the slider is drawn, which would silently rewrite valid values loaded from a file
@@ -3807,6 +3832,16 @@ mod tests {
         assert!(e.contains("--d3d12") && e.contains("--vulkan"), "{e}");
     }
 
+    /// Two frames used to end before the export and report success.
+    #[test]
+    fn a_turntable_needs_frames_enough_to_run() {
+        assert_eq!(super::turntable_run(None).unwrap(), 4);
+        assert_eq!(super::turntable_run(Some(3)).unwrap(), 3);
+        for frames in [1, 2] {
+            let e = super::turntable_run(Some(frames)).unwrap_err().to_string();
+            assert!(e.contains("--frames 3"), "{e}");
+        }
+    }
     #[test]
     fn a_pick_opens_the_selections_tab_and_leaves_render_look_and_export() {
         use super::ui::{Selection as S, Tab};
